@@ -1,0 +1,67 @@
+name: agents
+
+services:
+  cfp:
+    build:
+      context: ./selection-service
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_PATH: /data/cfp.sqlite3
+      CONFIRMATION_DAYS: ${CONFIRMATION_DAYS:-}
+      DEMO_EMAIL_FAIL: ${DEMO_EMAIL_FAIL:-0}
+      DEMO_PROGRAM_FAIL: ${DEMO_PROGRAM_FAIL:-0}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in microservices/.env}
+    ports:
+      - "8000:8000"
+    volumes:
+      - cfp-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health/ready')"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+  identity:
+    build:
+      context: ./identity-service
+      dockerfile: Dockerfile
+    environment:
+      AUTH_DATABASE_PATH: /data/identity.sqlite3
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in microservices/.env}
+      BOOTSTRAP_ADMIN_TOKEN: ${BOOTSTRAP_ADMIN_TOKEN:?Set BOOTSTRAP_ADMIN_TOKEN in microservices/.env}
+      ACCESS_TOKEN_MINUTES: ${ACCESS_TOKEN_MINUTES:-30}
+    expose:
+      - "8001"
+    volumes:
+      - identity-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8001/health/ready')"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "5173:80"
+    depends_on:
+      cfp:
+        condition: service_healthy
+      identity:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/ || exit 1"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  cfp-data:
+    name: agents_cfp-data
+  identity-data:
+    name: agents_identity-data
