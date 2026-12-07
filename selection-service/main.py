@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 from typing import Annotated
 
 import jwt
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.openapi.docs import get_swagger_ui_html
 from pydantic import BaseModel, Field
 
@@ -45,11 +46,13 @@ class RevisionApproval(BaseModel): approved: bool
 class ExpireIn(BaseModel): edition_id: str
 
 
-def current_principal(authorization: Annotated[str | None, Header()] = None) -> Principal:
-    if not authorization or not authorization.startswith("Bearer "):
+bearer_scheme = HTTPBearer(auto_error=False)
+
+def current_principal(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)] = None) -> Principal:
+    if not credentials:
         raise HTTPException(401, "Bearer token required", headers={"WWW-Authenticate": "Bearer"})
     try:
-        claims = jwt.decode(authorization[7:], JWT_SECRET, algorithms=["HS256"], issuer=JWT_ISSUER)
+        claims = jwt.decode(credentials.credentials, JWT_SECRET, algorithms=["HS256"], issuer=JWT_ISSUER)
         return Principal(claims["sub"], claims.get("permissions", []))
     except jwt.ExpiredSignatureError as error:
         raise HTTPException(401, "Token expired", headers={"WWW-Authenticate": "Bearer"}) from error
