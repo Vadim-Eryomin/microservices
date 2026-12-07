@@ -14,7 +14,7 @@ JWT_SECRET = os.getenv("JWT_SECRET", "")
 if len(JWT_SECRET) < 32 or JWT_SECRET.startswith("replace-"):
     raise RuntimeError("Set JWT_SECRET to a random value with at least 32 characters")
 JWT_ISSUER = "conference-identity"
-app = FastAPI(title="Conference Talk Selection", version="1.0.0", docs_url=None)
+app = FastAPI(title="Conference Talk Selection", version="1.0.0", docs_url=None, servers=[{"url": "/api"}])
 
 @app.get("/docs", include_in_schema=False)
 def docs():
@@ -72,7 +72,7 @@ def invoke(fn, *args, **kwargs):
 
 
 def proposal_edition(pid: str) -> tuple[object, object]:
-    proposal = invoke(service.proposal, pid)
+    proposal = invoke(store.proposal, pid)
     selection_round = invoke(service.round, proposal["round_id"])
     return proposal, selection_round
 
