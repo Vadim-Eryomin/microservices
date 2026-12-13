@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 from typing import Annotated
 
 import jwt
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.openapi.docs import get_swagger_ui_html
 from pydantic import BaseModel, Field
 
@@ -14,7 +15,7 @@ JWT_SECRET = os.getenv("JWT_SECRET", "")
 if len(JWT_SECRET) < 32 or JWT_SECRET.startswith("replace-"):
     raise RuntimeError("Set JWT_SECRET to a random value with at least 32 characters")
 JWT_ISSUER = "conference-identity"
-app = FastAPI(title="Conference Talk Selection", version="1.0.0", docs_url=None)
+app = FastAPI(title="Conference Talk Selection", version="1.0.0", docs_url=None, servers=[{"url": "/api"}])
 
 @app.get("/docs", include_in_schema=False)
 def docs():
@@ -45,11 +46,13 @@ class RevisionApproval(BaseModel): approved: bool
 class ExpireIn(BaseModel): edition_id: str
 
 
-def current_principal(authorization: Annotated[str | None, Header()] = None) -> Principal:
-    if not authorization or not authorization.startswith("Bearer "):
+bearer_scheme = HTTPBearer(auto_error=False)
+
+def current_principal(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)] = None) -> Principal:
+    if not credentials:
         raise HTTPException(401, "Bearer token required", headers={"WWW-Authenticate": "Bearer"})
     try:
-        claims = jwt.decode(authorization[7:], JWT_SECRET, algorithms=["HS256"], issuer=JWT_ISSUER)
+        claims = jwt.decode(credentials.credentials, JWT_SECRET, algorithms=["HS256"], issuer=JWT_ISSUER)
         return Principal(claims["sub"], claims.get("permissions", []))
     except jwt.ExpiredSignatureError as error:
         raise HTTPException(401, "Token expired", headers={"WWW-Authenticate": "Bearer"}) from error
@@ -72,7 +75,7 @@ def invoke(fn, *args, **kwargs):
 
 
 def proposal_edition(pid: str) -> tuple[object, object]:
-    proposal = invoke(service.proposal, pid)
+    proposal = invoke(store.proposal, pid)
     selection_round = invoke(service.round, proposal["round_id"])
     return proposal, selection_round
 
