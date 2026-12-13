@@ -160,11 +160,18 @@ export function ReviewerActions({ proposal, busy, run }: ActionProps) {
   const previous = proposal.reviews?.find(
     (review) => review.reviewer_id === user.id && review.version === version,
   );
-  const [scores, setScores] = useState(previous?.scores ?? {});
+  const [scores, setScores] = useState<Record<string, number>>(() =>
+    Object.fromEntries(
+      Object.entries(previous?.scores ?? {}).filter(
+        ([key, score]) => round.criteria.includes(key) && [1, 2, 3, 4, 5].includes(score),
+      ),
+    ),
+  );
   const [text, setText] = useState(previous?.justification ?? '');
   const [recusing, setRecusing] = useState(false);
   const [reason, setReason] = useState('');
   const changed =
+    previous?.counted === false ||
     text.trim() !== previous?.justification ||
     round.criteria.some((key) => previous?.scores[key] !== scores[key]);
   const complete = round.criteria.every((key) => [1, 2, 3, 4, 5].includes(scores[key])) && !!text.trim();
@@ -175,7 +182,12 @@ export function ReviewerActions({ proposal, busy, run }: ActionProps) {
         <ClipboardCheck size={20} />
         Моя рецензия
       </h2>
-      {previous && (
+      {previous?.counted === false ? (
+        <div className="proposal-warning" role="status">
+          <strong>Рецензия не засчитана</strong>
+          <p>Проверьте оценки по каждому критерию и обоснование. Затем нажмите «Обновить рецензию».</p>
+        </div>
+      ) : previous && (
         <div className="proposal-line proposal-success">
           <Check size={17} />
           Рецензия отправлена. До решения комитета её можно изменить.
@@ -291,13 +303,13 @@ function ReviewItem({ proposal, review }: { proposal: Proposal; review: Review }
           Версия {review.version} · {dateTime(review.created_at)}
         </span>
       </div>
-      {proposal.role === 'coordinator' && review.counted === false && (
+      {review.counted === false && (
         <span className="proposal-caption">Не учитывается в текущем решении</span>
       )}
       <div className="proposal-tags">
         {Object.entries(review.scores).map(([key, value]) => (
           <span key={key} className="proposal-tag">
-            {key} <strong>{value} / 5</strong>
+            {key} <strong>{String(value)} / 5</strong>
           </span>
         ))}
       </div>

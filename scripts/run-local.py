@@ -16,6 +16,10 @@ root = Path(__file__).resolve().parents[1]
 state = root / ".local/data"
 state.mkdir(parents=True, exist_ok=True)
 values = {**dotenv_values(root / ".env"), **os.environ}
+if values.get("APP_ENV", "development") != "development":
+    raise SystemExit(
+        "Локальная сборка предназначена для APP_ENV=development. Для production используйте Compose."
+    )
 web, auth, cfp = (
     str(values.get(k) or default)
     for k, default in (("WEB_PORT", 5173), ("AUTH_PORT", 8001), ("DOCS_PORT", 8000))
@@ -62,19 +66,13 @@ try:
                 ACCESS_TOKEN_MINUTES=values.get("ACCESS_TOKEN_MINUTES") or "30",
             )
         else:
-            env["APP_ENV"] = values.get("APP_ENV") or "development"
+            env["APP_ENV"] = "development"
             env.update(
                 DATABASE_PATH=str(state / "cfp.sqlite3"),
                 SHARD_1_PATH=str(state / "cfp-1.sqlite3"),
                 IDENTITY_URL=loopback + auth,
             )
             for name in (
-                "PROGRAM_URL",
-                "PROGRAM_TOKEN",
-                "MAIL_URL",
-                "MAIL_TOKEN",
-                "CRM_URL",
-                "CRM_TOKEN",
                 "KAFKA_BOOTSTRAP_SERVERS",
                 "REDIS_URL",
                 "CATALOG_URL",

@@ -12,7 +12,7 @@ venv="$root/.local/venv"
 if [[ ! -x "$venv/bin/python" ]]; then uv venv --python 3.11 "$venv"; fi
 uv pip install --python "$venv/bin/python" -r identity-service/requirements.txt -r selection-service/requirements.txt nodejs-wheel==22.20.0
 export PATH="$venv/lib/python3.11/site-packages/nodejs_wheel/bin:$venv/bin:$PATH"
-python scripts/init-env.py
+if [[ "${1:-}" != "--build-only" ]]; then python scripts/init-env.py; fi
 mkdir -p .local/website
 if ! cmp -s frontend/package-lock.json .local/website/package-lock.json || [[ ! -x .local/website/node_modules/.bin/vite ]]; then
   cp frontend/package*.json .local/website/
@@ -24,11 +24,8 @@ from pathlib import Path
 import shutil
 source = Path("frontend/src")
 target = Path(".local/website/src")
-if not target.exists():
-    target.mkdir()
-for path in source.iterdir():
-    if path.is_file():
-        shutil.copy2(path, target / path.name)
+shutil.copytree(source, target, dirs_exist_ok=True)
 PY
 (cd .local/website && "$venv/bin/npm" run build)
+if [[ "${1:-}" == "--build-only" ]]; then exit 0; fi
 exec python scripts/run-local.py

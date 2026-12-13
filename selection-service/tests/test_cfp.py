@@ -855,6 +855,126 @@ class CFPTests(unittest.TestCase):
                     self.assertEqual(2, app.tick()["expired"])
                     self.assertEqual(0, app.tick()["expired"])
 
+    def test_old_submissions_are_restored_per_snapshot_without_sharing_a_later_draft(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "old-submissions.db")
+            t = self.deadline.isoformat()
+            with closing(sqlite3.connect(path)) as old, old:
+                old.executescript(BASELINE)
+                old.execute(
+                    """INSERT INTO rounds VALUES('r','edition-1',?,'["one"]',1,'closed',?)""",
+                    (t, t),
+                )
+                for pid, final in (("draft-withdrawn", 2), ("published", 3)):
+                    old.execute(
+                        """INSERT INTO proposals VALUES(?,'r','speaker','withdrawn',?,NULL,?,?)""",
+                        (pid, final, t, t),
+                    )
+                    for version in range(1, final + 1):
+                        old.execute(
+                            """INSERT INTO versions VALUES(?,?,'Title','body','text',?,'["speaker"]',?)""",
+                            (pid, version, f"{pid} v{version}", t),
+                        )
+                    old.execute(
+                        """INSERT INTO outbox(id,kind,payload,created_at) VALUES(?,'talk.submitted',?,?)""",
+                        (pid, json.dumps({"proposal_id": pid, "version": 1}), t),
+                    )
+                old.execute(
+                    """INSERT INTO messages VALUES('m','published',2,'speaker','speaker','v2 discussion',?)""",
+                    (t,),
+                )
+            first = Store(path)
+            with closing(first.db):
+                app = CFP(first)
+                self.fails(403, app.detail, "draft-withdrawn", self.coord, "coordinator")
+                self.assertEqual([], app.list_for(self.coord, "coordinator"))
+                with first.atomic():
+                    # Mimic a previous upgrade that only imported the first
+                    # event and guessed a version for a different submission.
+                    for version in (2, 2, 3):
+                        first.emit(
+                            "talk.submitted", {"proposal_id": "published", "version": version}
+                        )
+                    unverified = first.emit("talk.submitted", {"proposal_id": "draft-withdrawn"})
+                    first.db.execute(
+                        """INSERT INTO saga_steps(proposal_id,version,step,state,event_id,created_at)
+                        VALUES('draft-withdrawn',2,'legacy_submitted','compensated',?,?)""",
+                        (unverified, t),
+                    )
+                    for version in (True, "2", 2.5):
+                        first.emit(
+                            "talk.submitted", {"proposal_id": "draft-withdrawn", "version": version}
+                        )
+            for _ in range(2):
+                restored = Store(path)
+                with closing(restored.db):
+                    app = CFP(restored)
+                    self.fails(403, app.detail, "draft-withdrawn", self.coord, "coordinator")
+                    self.fails(
+                        403, app.message, self.coord, "draft-withdrawn", "Question", "internal"
+                    )
+                    self.assertEqual(
+                        "legacy_unverified", app.saga("draft-withdrawn")["steps"][-1]["step"]
+                    )
+                    self.assertEqual(
+                        ["published"], [p["id"] for p in app.list_for(self.coord, "coordinator")]
+                    )
+                    public = app.detail("published", self.coord, "coordinator")
+                    self.assertEqual([1, 2, 3], [v["version"] for v in public["versions"]])
+                    self.assertEqual(
+                        [1, 2, 3],
+                        [
+                            s["version"]
+                            for s in public["saga"]["steps"]
+                            if s["step"] == "legacy_submitted"
+                        ],
+                    )
+                    self.assertEqual(["v2 discussion"], [m["body"] for m in public["messages"]])
+                    self.assertEqual(
+                        "v2 discussion",
+                        app.detail("published", self.speaker, "speaker")["messages"][0]["body"],
+                    )
+
+    def test_invalid_stored_reviews_do_not_meet_the_decision_threshold(self):
+        self.reviewed()
+        self.app.close_round(self.coord, self.rid)
+        bad = [
+            ({"relevance": 99, "quality": 5}, "Out of range"),
+            ({"relevance": True, "quality": 5}, "Boolean"),
+            ({"relevance": 2.5, "quality": 5}, "Fraction"),
+            ({"relevance": "3", "quality": 5}, "String"),
+            ({"relevance": 4}, "Incomplete"),
+            ({**SCORES, "extra": 1}, "Additional key"),
+            (SCORES, "   "),
+            ({"relevance": float("nan"), "quality": 5}, "Nonfinite"),
+            ([], "Array"),
+            (None, "Broken JSON"),
+        ]
+        for scores, reason in bad:
+            with self.subTest(reason=reason):
+                raw = json.dumps(scores) if scores is not None else "{"
+                with self.db.atomic():
+                    self.db.db.execute(
+                        """UPDATE reviews SET scores=?,justification=?
+                        WHERE proposal_id=? AND reviewer_id='reviewer2'""",
+                        (raw, reason, self.pid),
+                    )
+                view = self.committee_view()
+                self.assertEqual(1, view["completed_reviews"])
+                self.assertEqual(2, len(view["reviews"]))
+                self.assertFalse(
+                    next(r["counted"] for r in view["reviews"] if r["reviewer_id"] == "reviewer2")
+                )
+                self.fails(409, self.app.decide, self.coord, self.pid, "accepted")
+                self.assertEqual(
+                    raw, self.db.get("SELECT scores FROM reviews WHERE reviewer_id='reviewer2'")[0]
+                )
+        with self.db.atomic():
+            self.db.db.execute("""UPDATE reviews SET scores='{"relevance":4.0,"quality":5.0}',
+                justification='Legacy HTTP values' WHERE reviewer_id='reviewer2'""")
+        self.assertEqual(2, self.committee_view()["completed_reviews"])
+        self.assertEqual("accepted", self.app.decide(self.coord, self.pid, "accepted")["outcome"])
+
     def test_legacy_pending_outbox_resumes_instead_of_skipping_program_ack(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "old.db")

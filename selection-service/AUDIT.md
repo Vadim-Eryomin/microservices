@@ -1,26 +1,27 @@
-# Independent audit
+# Независимый аудит отбора
 
-The independent critic reviewed the service boundaries, identity flow, API authorization, React Admin routes, Docker setup, and tests. Findings were corrected and the relevant checks were rerun.
+Аудитор не участвовал в первоначальной реализации. Использованы изолированные аккаунты, HTTP через nginx, временные SQLite, воспроизведения на прежней схеме, живые Redis и Kafka. Проверки проводились отдельно от прогона разработчиков. Ни один вывод не опирается на реальные учётные данные пользователей.
 
-## Findings and status
+## Реестр текущего аудита
 
-| ID | Severity | Finding | Status |
+| ID | Уровень | Воспроизведение и затронутый компонент | Исправление и повторная проверка |
 |---|---|---|---|
-| ID-01 | CRITICAL | Compose and local defaults exposed a predictable JWT signing secret. | Resolved: both services reject missing/weak keys; Compose requires a configured secret. |
-| ID-02 | HIGH | First public registrant could claim global admin. | Resolved: first account requires a one-time server-side bootstrap token and receives only global group-management permission. |
-| ID-03 | MEDIUM | Domain role inference was not scoped to the proposal edition. | Resolved: domain commands check the concrete permission for the target edition. |
-| ID-04 | MEDIUM | Existing groups had no edit path in the admin UI. | Resolved: list and detail views link to group editing. |
-| ID-05 | HIGH | A committee member who authored a proposal could read committee material or decide their own submission. | Resolved: owners/coauthors are recused in both HTTP and domain layers; their speaker view remains available. |
-| ID-06 | MEDIUM | A user with multiple permissions in the same edition could be assigned only one inferred role. | Resolved: each domain command checks its own permission directly; multiple grants can coexist. |
+| RC-01 | HIGH | `domain_schema.py`, `cfp.py`, `projections.py`. Импорт отозванного старого черновика считался свидетельством подачи, комитет получал его текст. | Закрыто. Импорт сам по себе прав не даёт. Проверено на старой и ранее обновлённой БД, включая список и прямую ссылку. |
+| RC-02 | MEDIUM | `cfp.py` и `rounds.tsx`. Старая принятая заявка с пустой датой оставалась без срока после установки длительности раунда. | Закрыто. Счётчик пропусков и явная выдача полного срока со дня команды. Повтор и смена настройки не сдвигают назначенную дату. |
+| RC-03 | HIGH | `cfp.py`, `main.py`, `proposal-content.tsx`. При первой подаче версии 2 раскрывались начальный черновик, служебные поля и имена ранних соавторов. | Закрыто. Ограничены снимки, ссылки на базовую версию, имена и обсуждения. Проверены обе роли ПК и сохранение отвода по истории. |
+| RC-04 | LOW | `main.py`. Для чужого ID ответы 403 и 409 различались при подборе версии. | Закрыто. Сначала проверяются права и назначение, затем номер версии. Повторено с совпадающими и устаревшими номерами. |
+| RC-05 | MEDIUM | `cfp.py` и `proposals.tsx`. После отзыва права просмотра при действующем назначении оставалась возможность оценить заявку. | Закрыто. Для оценки и самоотвода обязательны просмотр и отправка. Повторены команды с частичным отзывом и проверена форма у координатора. |
+| RC-06 | MEDIUM | `proposal-reviews.tsx`. После выдачи прав новому рецензенту кнопка обновления повторно читала только заявку. | Закрыто. Обновляется также справочник. В Chromium проверены запрос и появление участника без полной перезагрузки. |
+| RC-07 | HIGH | `cfp.py`, `projections.py`. В старой системе после подачи v1, редактирования v2 и отзыва без повторной подачи ПК мог открыть личную v2. | Закрыто. Для отозванной версии проверяется передача именно её номера. Повторено на старой БД, в общем и отдельном списках и по прямой ссылке. |
+| RC-08 | MEDIUM | `domain_schema.py`. Для поданных v1, v2 и v3 после импорта исчезала средняя версия с обсуждением. | Закрыто. Восстановление по паре заявки и версии, недостоверные шаги сохраняются без выдачи доступа. Повторный запуск оставил три снимка и переписку v2. |
+| RC-09 | MEDIUM | `cfp.py`. Старая оценка 99 из 5 закрывала минимум и позволяла новое принятие. | Закрыто. Набор критериев, типы, диапазон и обоснование проверяются при подсчёте. Результат с 99 остаётся в истории, попытка решения даёт 409. Число 4.0 старой схемы допускается как целое. |
+| RC-10 | LOW | `gateways.py` и `tests/test_http.py`. Строка пробелов принималась как адрес Kafka, тесты зависели от внешнего APP_ENV. | Закрыто. Пустое значение после очистки отклоняется, тесты запускаются с отдельным окружением. Проверено при APP_ENV=production. |
+| RC-11 | LOW | `projections.py`, `dashboard.tsx` и `proposal-reviews.tsx`. При некорректной сохранённой оценке список показывал «Оценено», форма предлагала повторно отправить старые критерии. | Закрыто. Список и форма сообщают о необходимости исправления. В Chromium проверены 99 из 5 и лишний старый критерий. После обновления осталась действительная оценка 5, вернулись `counted=true` и `reviewed=1`. |
 
-No unresolved critical or high findings remain in the final audit pass.
+Итого 11 замечаний. CRITICAL 0, HIGH 3, MEDIUM 5, LOW 3. После повторного воспроизведения все 11 закрыты. По итогам проверки зависимостей также обновлены библиотеки API, JWT сокращён до идентификаторов сеанса и времени. Аудитор отдельно проверил отзыв сеансов до и после обновления и проверку принадлежности соавторов к Identity.
 
-## Final checks
+## Доказательства и границы
 
-- Compose configuration: PASSED.
-- Docker image builds for selection, identity, and frontend: PASSED.
-- Selection domain suite: PASSED (10 tests).
-- Identity HTTP suite: PASSED (2 tests).
-- Routed smoke check: PASSED for public pages and rounds, bootstrap enforcement, registration/login, group assignment, scoped JWT permissions, anonymous API denial, and an authorized command.
-
-Known MVP limitations are documented in [README.md](README.md), [SECURITY.md](SECURITY.md), and [DEPLOYMENT.md](DEPLOYMENT.md).
+- [Доменные регрессии](tests/test_cfp.py), [HTTP](tests/test_http.py), [изоляция и Redis](tests/test_boundaries.py), [браузер](../tests/e2e.py).
+- В повторном независимом проходе воспроизведены случаи с ранними версиями, ошибочными оценками и отзывом прав. Проверены JSON Schema для всех 19 типов исходящих событий и защита от лишних закрытых полей.
+- Условия выпуска остаются отдельными от исправленных дефектов. Запуск Compose и Kafka UI заблокирован состоянием Docker хоста. Реальные внешние шлюзы и TLS рабочей среды не проверены. См. [статусы проверок](TESTING.md).

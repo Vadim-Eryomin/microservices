@@ -1,7 +1,58 @@
-# Deployment
+# Развёртывание
 
-Full local stack: from `microservices/`, run `docker compose up --build`. The CFP API listens at `8000`, the frontend at `5173`; identity is reachable from frontend nginx at internal port `8001`. The selection database is in volume `agents_cfp-data`; identity has a separate `agents_identity-data` volume. Compose health checks gate frontend startup on both APIs.
+Все команды выполняются в `microservices`. На пустом окружении скрипт `python3 scripts/init-env.py` создаёт `.env` с двумя случайными ключами, используя права 0600. Повторный запуск сохраняет имеющийся файл и ключи. Для ранее созданного файла проверьте владельца и ограничьте доступ. Файл `.env.example` содержит только образцы. Не копируйте рабочие секреты в Git, архив, клиентский код или журнал CI.
 
-Set `JWT_SECRET` to a long random value shared by `cfp` and `identity` before deployment. Optional configuration: `ACCESS_TOKEN_MINUTES` (default 30), `CONFIRMATION_DAYS` (unset means no configured confirmation expiry), `DEMO_EMAIL_FAIL` and `DEMO_PROGRAM_FAIL` (adapter failure simulation). Copy `.env.example` to `.env`; never commit real secrets.
+## Локальный запуск
 
-Back up both volumes before upgrades. `docker compose down` preserves databases; `docker compose down -v` deletes both. This MVP uses one SQLite database per service and is single-instance. For production, add TLS at an ingress, secret management, scheduled outbox/expiry workers, monitoring, and tested backups. External email and program systems are not wired in this MVP.
+```bash
+./scripts/local.sh
+```
+
+Для Linux нужны Bash, `uv` и доступ к установочным пакетам. Скрипт использует Python 3.11, Node.js 22.20, `npm ci` и отдельную рабочую копию в `.local/website`. Базы сохраняются в `.local/data`. Vite preview и оба API слушают только loopback. Порты меняются через `WEB_PORT`, `AUTH_PORT` и `DOCS_PORT`. Режим предназначен для разработки. После остановки Ctrl+C повторный запуск откроет те же базы.
+
+Если оставить `REDIS_URL` и `KAFKA_BOOTSTRAP_SERVERS` пустыми, списки читаются из SQLite, обработка событий выполняется локально. Можно указать адреса своих изолированных тестовых экземпляров. При наличии `CATALOG_URL` сервис читает указанный каталог даже в разработке. При пустом адресе используется [catalog.json](catalog.json). В каталоге есть примеры выпусков. Раунды создаёт координатор.
+
+## Полная локальная конфигурация
+
+```bash
+python3 scripts/init-env.py
+docker compose config --quiet
+docker compose up --build -d
+docker compose ps
+curl -fsS http://127.0.0.1:5173/api/health/ready
+curl -fsS http://127.0.0.1:5173/auth/health/ready
+```
+
+- Образы API используют Python 3.12 и непривилегированных пользователей. nginx 1.30 раздаёт результаты сборки на Node.js 22. Снаружи доступны только локальные порты сайта 5173, документации отбора 8000 и Kafka UI 8080.
+- Identity проверяет доступность БД. Отбор проверяет оба шарда. Сбой Redis переводит чтение на SQLite. При сбое Kafka или шлюзов очередь ждёт подтверждения. Проверка готовности API сама по себе не подтверждает доставку.
+- Kafka 4.1.1 работает с одним брокером и одним контроллером KRaft. Для локальной демонстрации включено автоматическое создание топиков. Redis ограничен 128 МБ, потеря кэша допустима. Порты обоих сервисов остаются внутри сетей Compose.
+- `docker compose logs --tail=100 cfp identity` показывает диагностические записи. Сопоставляйте запросы по `X-Request-ID`. `docker compose down` останавливает процессы и сохраняет тома. Не удаляйте тома с рабочими данными.
+
+## Настройка рабочей среды
+
+Файл [docker-compose.prod.yml](../docker-compose.prod.yml) применяется вместе с базовым. Используйте отдельное окружение с собственными томами. В базовом файле имена томов данных зафиксированы для совместимости со старой установкой. Смена только имени Compose-проекта не обеспечивает изоляцию этих двух томов. Нельзя подключать рабочие шлюзы к демонстрационным очередям.
+
+1. Подайте `JWT_SECRET`, `BOOTSTRAP_ADMIN_TOKEN` и секреты шлюзов через закрытое окружение процесса Compose или менеджер секретов. Ротация общего ключа JWT должна затрагивать оба сервиса одновременно и завершает выданные сеансы.
+2. Установите `CATALOG_URL` на HTTPS GET-ресурс со списком вида `[{"edition_id":"conf-a","title":"Конференция"}]`. Допустимы уникальные непустые коды длиной до 120 символов без звёздочек и непустые названия длиной до 180. В рабочем режиме новый раунд можно открыть лишь по известному коду.
+3. Передайте полные HTTPS URL `PROGRAM_URL`, `CRM_URL`, `MAIL_URL` и разные `PROGRAM_TOKEN`, `CRM_TOKEN`, `MAIL_TOKEN`. Проверьте [формат запросов и квитанций](EVENTS.md) в тестовых средах провайдеров, включая повтор с тем же ключом и подтверждение освобождения слота. Режим `production` включает сетевые клиенты. Отказы шлюза видны как незавершённые доставки. Демонстрационные обработчики в этом режиме выключены.
+4. Настройте внешний HTTPS-прокси на локальный порт сайта. Сохраните пути `/api/` и `/auth/`. Закройте от публичного доступа внутренние пути, метрики, Swagger и Kafka UI. Для лимитов по IP при наличии общего прокси настройте передачу реального IP только от доверенного прокси или ограничение на внешней границе. Текущий nginx считает адрес прямого соединения. Сертификат, DNS и публичный домен предоставляет эксплуатирующая сторона.
+5. Запустите обновление после проверки резервных копий.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml config --quiet
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build -d
+docker compose -f docker-compose.yml -f docker-compose.prod.yml ps
+```
+
+В этом варианте Compose требует параметры интеграций, устанавливает `APP_ENV=production` и исключает Kafka UI из стандартного запуска. Внутренний транспорт Compose рассчитан на доверенный хост. Межузловое шифрование, отказоустойчивый кластер Kafka, балансировщик, резервная площадка и автоматическая выдача сертификатов в поставку не входят.
+
+## Обновление и восстановление
+
+1. Остановите входящий трафик и оба API. Сохраните версию исходников, конфигурацию в защищённом хранилище, тома `agents_identity-data` и `agents_cfp-data` и отдельную резервную копию Kafka. При копировании SQLite сохраняйте весь закрытый комплект с журналами, обоими шардами и локальными адаптерами. Для Kafka используйте согласованный снимок остановленного тома `kafka-data` либо средства резервирования своей инфраструктуры.
+2. На копии проверьте процедуры из [DATABASE.md](DATABASE.md). Сервисы обновляют SQLite при старте. При конфликте выпусков или недоступном файле выясните причину до открытия трафика. Для старых раундов без срока настройте его в «Раунды». Проверьте счётчик `pending_deadlines`. Существующие выданные сроки сохраняются.
+3. После запуска проверьте обе готовности, список конференций, вход, группы, работу каждого шарда и динамику недоставленных событий. Контролируйте рост ошибок, DLQ и отказов почты через `/api/metrics` с глобальным правом `outbox.manage`, карточку ПК и логи. Метрики Identity доступны по `/auth/metrics` администратору доступа.
+4. При необходимости возврата остановите запись, сохраните проблемное состояние отдельно и восстановите согласованный снимок с совместимой версией кода. Проверьте `PRAGMA integrity_check` и `PRAGMA foreign_key_check`, действительность прав, отозванные сеансы и уже применённые внешние события. Сверяйте ID до повторной отправки. Проверка восстановления на данных рабочей площадки не проводилась.
+
+## Границы проверки
+
+На машине разработки конфигурации Compose проверены командой `config`. Docker daemon не смог создать сетевые правила NAT PREROUTING. Конкретный запуск этих контейнеров и Kafka UI остаётся непроверенным. Обе службы API, собранный сайт, nginx, Kafka и Redis проверялись напрямую на loopback. Перед приёмом пользователей нужны запуск образов на целевой площадке, проверка TLS, шлюзов и восстановления. См. [протокол проверок](TESTING.md).

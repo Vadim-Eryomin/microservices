@@ -1,29 +1,33 @@
-# Assumptions and open questions
+# Допущения и открытые вопросы
 
-## Adopted from the board (A1–A7)
+Основа — описание Event Storming в задании, исходная документация проекта и приложенный список «Косяки.md». Отдельные файлы доски `.holst` и PRD в доступном проекте не обнаружены. Ниже зафиксировано, как прежние A1–A7 применены с учётом более поздних требований. Это рабочие решения, которые можно сверить с первоисточником.
 
-- A1: intake closes at the configured deadline; an organizer may close it explicitly.
-- A2: coordinator makes the decision after the round's configured minimum reviews.
-- A3: requested revision is represented as a new proposal version and requires review against that version.
-- A4: confirmation period is configured by `CONFIRMATION_DAYS`; blank means no expiry deadline is set. Coordinators trigger expiry with `POST /confirmations/expire`.
-- A5: the decision is stored and visible in the speaker view independently of email.
-- A6: one round per conference edition (database unique constraint).
-- A7: edition and account identifiers are external IDs; only needed proposal snapshots/IDs are stored.
+| Код | Правило в реализации |
+|---|---|
+| A1 | Приём закрывается в указанный момент или раньше командой организатора. Сравнение строго до дедлайна. |
+| A2 | Число рецензий задаётся при открытии. После закрытия решение принимает ПК при достаточном числе зачтённых рецензий. |
+| A3 | Содержательная правка после закрытия образует отдельную версию. Её утверждает ПК, затем нужны оценки по утверждённой версии. |
+| A4 | Срок подтверждения в полных сутках задаётся для раунда. Новое требование R16 заменяет старую настройку общего срока и ручное истечение. Переменная `CONFIRMATION_DAYS` используется только для старой схемы. |
+| A5 | Публикация решения делает его доступным в кабинете. Ошибка почты не отменяет этот результат. |
+| A6 | На выпуск приходится один раунд. Приём, решения и резерв места относятся к этому выпуску. |
+| A7 | Каталог и Identity владеют идентификаторами выпусков и аккаунтов. Отбор хранит идентификаторы участников, название раунда и снимки заявки. |
 
-## Open questions from the board
+## Вопросы доски
 
-- Q1: obtain approval for the selected scope (submissions and review).
-- Q2: per-speaker submission limit is unspecified; not enforced.
-- Q3: minimum review count is supplied when creating each round; aggregation is a human coordinator decision, not an invented score formula.
-- Q4: post-decision withdrawal is not enabled; accepted proposals decline participation, and confirmed proposals use the post-confirmation decline flow.
-- Q5: confirmation duration is organizer configuration, not a hardcoded constant. An expiry sweep endpoint exists; no scheduled worker is included.
-- Q6: replacement after a decline is a manual organizer/program responsibility; event tells the program to free the slot.
-- Q7: authors are supplied in proposal content; account verification against an external author directory is not integrated. The submitting account is recorded separately and must appear among authors.
-- Q8: substantive changes after deadline need committee approval. The MVP allows a new version only after a revision request, then requires committee approval before re-review.
-- Q9: external adapters are local demos only; whether demos are acceptable for the course remains for the user/instructor.
-- Q10: load, SLO, availability and recovery targets are unspecified.
-- Q11: the MVP role source is the identity service's edition-scoped permission groups. How those groups will be provisioned from a production account/committee directory remains open.
-- Q12: accounting is outside the selected context.
-- Q13: in-progress access/review behavior after revocation is unspecified.
+| Код | Что принято и где это влияет |
+|---|---|
+| Q1 | Для сдачи выбран A4. Согласование с преподавателем в проекте не зафиксировано. ksqlDB оставлен за пределами сборки до подтверждения обязательности. |
+| Q2 | Число поданных заявок не ограничено. По явному уточнению в «Косяки.md» принят может быть один доклад. Толкование — один активный резерв на основного спикера в выпуске. Соавторство в другом докладе места не занимает. |
+| Q3 | Минимум назначает организатор. По каждому критерию требуются целые баллы 1–5 и обоснование. Это выбранная шкала проекта. Автоматического сведения в итоговый вердикт нет. |
+| Q4 | Отзыв разрешён до решения и в процессе доработки. При сохранённом неопубликованном решении изменения блокируются. Отклонённую заявку отозвать нельзя. После принятия есть отдельный отказ, включая отказ после подтверждения. |
+| Q5 | Срок начинается с публикации принятия. Для старых принятых заявок без даты срок начинается с явной настройки раунда координатором. Уже назначенные даты не сдвигаются. |
+| Q6 | Программа подтверждает освобождение слота. Организатор получает уведомление в карточке. Выбор замены остаётся за организатором. |
+| Q7 | Основной спикер определяется сеансом. Интерфейс добавляет соавторов через поиск зарегистрированной почты. Модель хранит ID авторов и проверяет авторство всех сохранённых версий. Полный каталог профилей и подтверждение согласия соавтора в объём не входят. |
+| Q8 | Любая правка полей заявки после дедлайна требует согласования. Ответ в обсуждении не меняет содержание версии. |
+| Q9 | В разработке используются локальные Каталог, Программа, CRM и почта. Рабочие HTTP-клиенты требуют согласованных шлюзов. Допустимость демонстрационных поставщиков на защите остаётся вопросом курса. |
+| Q10 | Нет заданных SLO, RPO, RTO и нагрузки. Два шарда SQLite демонстрируют маршрутизацию. Оба приложения и брокер работают на одном узле. Утверждения о предельной нагрузке требуют измерений. |
+| Q11 | Права задаёт администратор в Identity группами по выпускам. Самостоятельная регистрация не даёт прав ПК или спикера. |
+| Q12 | Бухгалтерские документы, билеты, видеоплатформа и платежи за пределами A4. |
+| Q13 | Отзыв прав действует со следующего запроса. Для новой оценки и самоотвода нужны оба права рецензента. Прежняя допустимая оценка сохраняется, пока не снято назначение или не зафиксирован конфликт. Удалённое стирание уже открытого экрана не предусмотрено. |
 
-Additional implementation limitations are listed in README and TESTING.
+Уточнения перечислены также в [API](API.md), [модели данных](DATABASE.md) и [контракте событий](EVENTS.md).

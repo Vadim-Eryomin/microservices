@@ -13,14 +13,15 @@ from datetime import UTC, datetime
 from typing import Annotated, Literal
 from urllib.parse import urlencode
 
-from cfp import DomainError
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import JSONResponse, PlainTextResponse
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
+
+from cfp import DomainError
 from gateways import Catalog, Identity, authorize, directory, execute, names
 from projections import Shards, can_manage, round_info
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
 
 log = logging.getLogger("uvicorn.error")
 shards = Shards()
@@ -349,10 +350,19 @@ def set_days(rid: str, body: Days, user: Identity):
     return execute(svc, user, svc.set_confirmation_days, rid, body.confirmation_days)
 
 
+def validate_coauthors(user, authors):
+    coauthors = set(authors) - {str(user)}
+    if coauthors and coauthors.difference(names(coauthors)):
+        raise DomainError(
+            400, "Проверьте соавторов. Каждый соавтор должен зарегистрироваться."
+        )
+
+
 @app.post("/rounds/{rid}/proposals", status_code=201)
 def create(rid: str, body: ProposalIn, user: Identity):
     svc = shards.find("rounds", rid)
     authorize(user, "proposal.submit", svc.round(rid)["edition_id"])
+    validate_coauthors(user, body.authors)
     data = body.model_dump(exclude_unset=True)
     return execute(svc, user, svc.create, rid, data)
 
@@ -458,6 +468,9 @@ def submit(pid: str, user: Identity):
 
 @app.put("/proposals/{pid}/content")
 def edit(pid: str, body: Edit, user: Identity):
+    if body.authors:
+        shards.find("proposals", pid).owned(pid, user, "proposal.edit")
+        validate_coauthors(user, body.authors)
     return apply_to_proposal(
         pid,
         user,

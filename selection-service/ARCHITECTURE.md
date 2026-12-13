@@ -1,39 +1,101 @@
-# Architecture
+# Архитектура «Секции»
 
-## Services and ownership
+Контекст A4 управляет отбором докладов. Аккаунты и группы общие для разных выпусков, поэтому у Identity свой API и своё хранилище. Раунд, заявка, рецензии, резерв единственного принятого доклада и исходящие события меняются согласованно в одном шарде отбора. Их разделение между процессами усложнило бы проверку этих инвариантов.
 
-The MVP uses three deployables. `identity-service` owns accounts, password hashes, groups, memberships, and JWT issuance. `selection-service` owns conference selection data: rounds, proposals, versions, assignments, conflicts, reviews, messages, decisions, notifications, and the transactional outbox. `frontend` serves the React Admin application and public pages, and proxies browser requests to the APIs. Each backend owns a separate SQLite database and Docker volume.
-
-The selected A4 bounded context remains one deployable domain service; separate services are justified for identity and the frontend, while individual entities are not split into microservices. The service does not own the conference catalog, account directory, email delivery, or public program.
-
-## Identity and authorization
-
-Registration/login happen through identity. It returns an HS256 JWT with an issuer, subject, expiry, and edition-scoped permission claims. Selection validates signature/issuer/expiry and checks permissions against the proposal's conference edition. The user ID in the token is the owner/reviewer identity; caller-supplied role headers are not used. Public round listing is unauthenticated and exposes only published intake metadata.
-
-Group changes are reflected when a new JWT is issued; the token lifetime is configurable. Group management requires a global administrator permission. See [identity service documentation](../identity-service/README.md) and [security notes](SECURITY.md).
-
-## Data and invariants
-
-SQLite is the durable source for each single-instance MVP service. The selection schema has unique constraints for one round per edition, one reviewer assignment and review per proposal/version, and one notification row per decision. Versions are append-only. Public descriptions and committee notes are separate columns; speaker responses never include committee notes, internal messages, or reviewer scores.
-
-Lifecycle is `draft → submitted → in_review → accepted | rejected | revision_requested → confirmed | declined | declined_after_confirmation`; `withdrawn` and `not_confirmed` are terminal. State changes go through domain commands. Intake checks the configured deadline and round state. Decisions require closed/expired intake and the per-round number of reviews.
-
-An outbox record is committed with decision/participation changes. Delivery is at-least-once; each event has a stable ID. The local program adapter applies confirmed-decline slot release once per event ID. Production consumers must also deduplicate by event ID. There is no exactly-once guarantee.
-
-## Request path
+## C4 · контекст
 
 ```mermaid
 flowchart LR
-  Browser --> Frontend[React Admin / nginx]
-  Frontend -->|/auth/*| Identity[Identity API]
-  Frontend -->|/api/*| Selection[Selection API]
-  Identity --> AuthDB[(Identity SQLite)]
-  Selection --> CfpDB[(Selection SQLite)]
-  Selection --> Outbox[Transactional outbox]
-  Outbox --> Mail[Local mail adapter]
-  Outbox --> Program[Local program adapter]
+  Speaker["Спикер"] -->|Заявка, правки, участие| Platform["Секция · отбор докладов"]
+  PC["Координатор ПК"] -->|Раунд, назначения, решения| Platform
+  Reviewer["Рецензент"] -->|Отзыв, обсуждение, самоотвод| Platform
+  Admin["Администратор"] -->|Группы и доступ| Platform
+  Guest["Гость"] -->|Открытые конференции| Platform
+  Platform -->|Запрашивает выпуски| Catalog["Каталог конференций"]
+  Platform -->|Подтверждение или отказ| Program["Программа"]
+  Platform -->|Статус участия| CRM["CRM спикеров"]
+  Platform -->|Опубликованное решение| Mail["Почтовый провайдер"]
 ```
 
-## Reliability and limits
+Системы за правой границей заменяются демонстрационными адаптерами в локальной конфигурации. Каталог предоставляет код и название выпуска. Программа владеет слотами, CRM ведёт подготовку спикеров, почтовый шлюз сопоставляет ID спикера с адресом.
 
-Both APIs provide liveness/readiness endpoints. SQLite uses persistent volumes; each service must run as one instance. HTTP operations serialize access to each service's local connection. Safe HTTP errors are returned. There is no external message broker, scheduled outbox worker, production telemetry, or real provider integration.
+## C4 · контейнеры полного стека
+
+```mermaid
+flowchart TB
+  Browser["Браузер · React SPA"] -->|HTTP на loopback, HTTPS на внешнем входе| Web["nginx · статические файлы и прокси"]
+  Web -->|/auth| Identity["Identity · FastAPI"]
+  Web -->|/api| Selection["Selection · FastAPI и фоновые задачи"]
+  Identity --> Users[("SQLite · аккаунты и группы")]
+  Selection -->|Профиль, рецензенты, имена| Identity
+  Selection --> S0[("SQLite · шард 0")]
+  Selection --> S1[("SQLite · шард 1")]
+  Selection --> Cache[("Redis · TTL 30 с")]
+  Selection <-->|События, группы и DLQ| Kafka[("Kafka · KRaft")]
+  Insight["Kafka UI · только для операторов"] --> Kafka
+  Selection -->|GET| Catalog["Каталог"]
+  Selection -->|Идемпотентные POST| Channels["Программа, CRM и почта"]
+```
+
+У каждой БД один владелец, у каждого API один процесс. В локальном режиме без брокера воркер передаёт события непосредственно в те же входящие очереди. Если адрес брокера настроен, сбой Kafka оставляет события в исходящей очереди. [Контракты интеграций](EVENTS.md) описывают разделение топиков и обработчиков.
+
+## C4 · компоненты отбора
+
+```mermaid
+flowchart LR
+  API["main.py · маршруты и валидация"] --> Auth["gateways.py · JWT, Identity, каталог"]
+  API --> Commands["execute · ключи идемпотентности"]
+  API --> Read["projections.py · ролевые выборки"]
+  Read --> Redis[("Redis")]
+  Commands --> Aggregate["cfp.py · раунд и заявка"]
+  Timer["Сроки · цикл 5 с"] --> Aggregate
+  Aggregate --> Store[("Store · SQLite, шаги саги, outbox")]
+  Read --> Store
+  Worker["delivery.py · обработка и квитанции"] <--> Store
+  Worker -->|integration_completed| Aggregate
+  Worker <--> Bus["delivery_kafka.py · Kafka"]
+  Worker --> Providers["delivery_https.py или delivery_adapters.py"]
+```
+
+### Команды и чтение
+
+- Владелец раунда определяет критерии, минимум рецензий, срок приёма и длительность подтверждения. Уникальность выпуска проверяется при размещении и вставке. Для каждой заявки важны текущая версия, согласованная основа, история авторства и действующие назначения.
+- При записи используются `BEGIN IMMEDIATE` и вложенные точки сохранения. Повтор команды по паре пользователя и `Idempotency-Key` на том же шарде возвращает зафиксированный ответ при совпадении отпечатка. Устаревший номер версии даёт 409 после проверки доступа. [API](API.md) описывает команды, исходные статусы, роли и ошибки.
+- CQRS реализован разделением команд агрегата и SQL-представлений для спикера, рецензента и ПК. Чтение видит результат завершённой транзакции. Источник состояния — таблицы предметной области. Снимки версий и шаги саги сохраняются для истории.
+- Новый выпуск направляется по первому байту SHA-256 кода выпуска по модулю 2. Старые выпуски остаются в исходном файле. Маршруты `/shards/0/proposals` и `/shards/1/proposals` позволяют независимо проверить выборки. При недоступности любого файла readiness всего сервиса не проходит. Перераспределение вручную требует остановки и согласованной миграции связанных данных. Схема демонстрирует шардирование на двух файлах одного узла.
+- Redis кэширует открытые раунды и ролевые списки со статусами. Ключ включает поколение процесса, шард, счётчик изменений соединения и хеш области доступа. Время жизни 30 секунд, тайм-аут сокета 150 мс. После записи меняется ключ. При ошибке чтение идёт в SQLite. Перед проверкой кэша учитываются дедлайны и актуальные права.
+- Identity проверяется при каждом закрытом запросе. Тайм-аут подключения 1 секунда, для операций 3 секунды. Каталог использует тайм-аут 3 секунды. Недоступность зависимости возвращает 503, когда её ответ нужен для команды. Редактирование заявок, рецензии и решения проходят проверки домена даже при прямом вызове API.
+
+## SAGA · отбор, участие и компенсация
+
+```mermaid
+flowchart TD
+  Draft["Черновик"] --> Submit["Подача версии"]
+  Submit --> Review["Назначение и рецензии"]
+  Review -->|Самоотвод| Replace["Снять назначение и исключить оценку"]
+  Replace --> Review
+  Review -->|Приём закрыт, оценок достаточно| Decision["Решение ПК скрыто, при принятии резерв"]
+  Decision --> Publish["Публикация решения в кабинете"]
+  Publish -->|Независимо| Letter["Почтовая очередь и повтор"]
+  Publish -->|Отклонена| Rejected["Завершено"]
+  Publish -->|Доработка| Revision["Новая версия и согласование ПК"]
+  Revision -->|Одобрено| Submit
+  Revision -->|Отклонено| Previous["Восстановить согласованную основу"]
+  Publish -->|Принята| Wait["Ожидание ответа"]
+  Submit -->|Отзыв| Cancel["Снять назначения"]
+  Review -->|Отзыв| Cancel
+  Wait -->|Отказ или срок истёк| CancelSlot["Снять резерв и назначения"]
+  Wait -->|Подтверждение| Pivot["PIVOT · участие подтверждено"]
+  Pivot --> Send["Доставить подтверждение Программе и CRM"]
+  Send -->|Обе квитанции| Done["Участие зарегистрировано"]
+  Pivot -->|Последующий отказ| Release["Поставить отказ в очередь после подтверждения"]
+  Done -->|Последующий отказ| Release
+  Release -->|Программа освободила слот и CRM приняла отказ| Free["Снять резерв и записать program.slot_released"]
+  Free --> Notice["Обновить CRM и уведомить организатора"]
+  Notice --> Compensated["Компенсация завершена"]
+```
+
+1. **До подтверждения** отбор владеет назначениями и резервом. При отказе, отзыве или истечении срока локальная компенсация снимает применимые ограничения. Заявка и история сохраняются. Отклонение поздней правки возвращает последнюю согласованную основу и учитывает оставшиеся назначения.
+2. **Точка необратимости** наступает при подтверждении спикером. Транзакция сохраняет `pivot_at` и `speaker.participation_confirmed` вместе со статусом. С этого момента отзыв невозможен. Повторяемые операции передают только разрешённые поля Программе и CRM.
+3. **После подтверждения** отказ является отдельной бизнес-командой. Пока предыдущая доставка не завершена, следующий отказ той же заявки ждёт в очереди. После подтверждения освобождения и обработки отказа CRM отбор снимает резерв и создаёт событие освобождения. Уведомление организатора доступно в карточке ПК. Письмо о решении доставляется независимо.
+4. **Восстановление** использует сохранённые `sagas`, `saga_steps`, `outbox`, `delivery_inbox` и `notifications`. Kafka допускает повторную доставку. Повтор сетевой операции идёт с исходным ID и задержкой до 60 секунд. Невалидный контракт фиксируется в журнале отказов и DLQ. Оператор сверяет [события и квитанции](EVENTS.md) перед возобновлением пропущенного шага. Подробности резервов и миграций есть в [DATABASE.md](DATABASE.md).

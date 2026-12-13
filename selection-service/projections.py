@@ -8,6 +8,7 @@ import uuid
 from datetime import UTC, datetime
 
 import redis
+
 from cfp import CFP, DomainError, Principal, Store
 
 log = logging.getLogger("uvicorn.error")
@@ -18,7 +19,10 @@ BASE = """
  JOIN rounds r ON p.round_id=r.id
 """
 EXCLUDE_AUTHORS = """
- WHERE (p.status<>'withdrawn' OR EXISTS (SELECT 1 FROM saga_steps s WHERE s.proposal_id=p.id AND s.step IN ('talk.submitted','legacy_submitted')))
+ WHERE (p.status<>'withdrawn' OR EXISTS (
+   SELECT 1 FROM saga_steps s WHERE s.proposal_id=p.id AND s.version=p.version
+   AND s.step IN ('talk.submitted','legacy_submitted','talk.updated',
+                  'talk.revision_proposed','talk.revision_approved','talk.revision_rejected')))
    AND p.status <> 'draft' AND p.speaker_id<>:actor AND NOT EXISTS (
    SELECT 1 FROM versions h, json_each(h.authors) a
    WHERE h.proposal_id=p.id AND a.value=:actor)
@@ -38,12 +42,13 @@ CREATE VIEW IF NOT EXISTS speaker_read_v2 AS
 CREATE VIEW IF NOT EXISTS committee_read_v2 AS """
     + BASE
     + """;
-CREATE VIEW IF NOT EXISTS reviewer_read_v2 AS
- SELECT b.*,a.reviewer_id, EXISTS(SELECT 1 FROM reviews rv WHERE rv.proposal_id=b.id
-     AND rv.version=b.version AND rv.reviewer_id=a.reviewer_id) AS reviewed
+CREATE VIEW IF NOT EXISTS reviewer_read_v3 AS
+ SELECT b.*,a.reviewer_id,r.criteria,rv.scores,rv.justification
  FROM ("""
     + BASE
     + """) b JOIN assignments a ON a.proposal_id=b.id AND a.status='assigned'
+ JOIN rounds r ON r.id=b.round_id
+ LEFT JOIN reviews rv ON rv.proposal_id=b.id AND rv.version=b.version AND rv.reviewer_id=a.reviewer_id
  WHERE NOT EXISTS (SELECT 1 FROM conflicts c WHERE c.proposal_id=b.id AND c.reviewer_id=a.reviewer_id);
 """
 )
@@ -180,7 +185,7 @@ class Shards:
                 (
                     "reviewer",
                     "review.assignment.view",
-                    "reviewer_read_v2",
+                    "reviewer_read_v3",
                     EXCLUDE_AUTHORS + " AND p.reviewer_id=:actor",
                 ),
             ]
@@ -202,6 +207,21 @@ class Shards:
                         {"actor": str(user), "editions": json.dumps(editions)},
                     ):
                         item = dict(row)
+                        if kind == "reviewer":
+                            raw = item.pop("scores")
+                            reason = item.pop("justification")
+                            criteria = item.pop("criteria")
+                            valid = (
+                                raw is not None
+                                and service._review_problem(
+                                    service._stored_scores(raw),
+                                    reason,
+                                    set(json.loads(criteria)),
+                                )
+                                is None
+                            )
+                            item["reviewed"] = int(valid)
+                            item["invalid_review"] = raw is not None and not valid
                         item.update(
                             role=kind, conference=row["conference"] or row["edition_id"]
                         )

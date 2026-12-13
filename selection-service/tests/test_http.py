@@ -243,6 +243,69 @@ class SelectionHTTPTests(unittest.TestCase):
         self.assertEqual([], self.call("chair", "GET", "/proposals"))
         self.call("chair", "GET", path, code=403)
 
+    def test_withdrawal_visibility_uses_the_current_version_in_list_and_detail(self):
+        private = self.submitted()
+        pid = private.split("/")[-1]
+        store = self.main.shards.by_edition("edition-1").s
+        # A v1 edit could leave v2 private even after v1 had been submitted.
+        with store.atomic():
+            store.db.execute(
+                """INSERT INTO versions
+                (proposal_id,version,title,abstract,public_description,committee_notes,authors,created_at)
+                SELECT proposal_id,2,'Private v2',abstract,public_description,'Private notes',authors,created_at
+                FROM versions WHERE proposal_id=? AND version=1""",
+                (pid,),
+            )
+            store.db.execute(
+                """UPDATE proposals SET status='withdrawn',version=2,approved_version=2
+                WHERE id=?""",
+                (pid,),
+            )
+            store.db.execute(
+                """UPDATE saga_steps SET step='legacy_submitted'
+                WHERE proposal_id=? AND step='talk.submitted'""",
+                (pid,),
+            )
+        self.assertEqual([], self.call("chair", "GET", "/proposals"))
+        self.assertEqual([], self.call("chair", "GET", "/shards/0/proposals"))
+        self.call("chair", "GET", private, code=403)
+        self.call("chair", "GET", private + "/notifications", code=403)
+        self.call("chair", "POST", private + "/messages", {"body": "Вопрос", "version": 2}, 403)
+        self.call("chair", "POST", private + "/decisions", {**ACCEPT, "version": 1}, 403)
+        owner = self.call("owner", "GET", private)
+        self.assertEqual("Private v2", owner["current_version"]["title"])
+        self.assertEqual("development", owner["delivery_mode"])
+        public = self.submitted()
+        self.call("owner", "PUT", public + "/content", {"title": "Поданная правка"})
+        self.call("owner", "POST", public + "/withdraw")
+        self.assertEqual(
+            ["Поданная правка"], [x["title"] for x in self.call("chair", "GET", "/proposals")]
+        )
+        self.assertEqual(2, self.call("chair", "GET", public)["version"])
+
+    def test_legacy_invalid_scores_are_auditable_and_cannot_unlock_a_decision(self):
+        path = self.submitted()
+        self.reviewed(path)
+        self.close()
+        store = self.main.shards.by_edition("edition-1").s
+        with store.atomic():
+            store.db.execute("UPDATE reviews SET scores=?", (json.dumps({"Новизна": 99}),))
+        invalid = self.call("chair", "GET", path)
+        self.assertEqual(0, invalid["completed_reviews"])
+        self.assertFalse(invalid["reviews"][0]["counted"])
+        self.assertEqual({"Новизна": 99}, invalid["reviews"][0]["scores"])
+        summary = self.call("reviewer", "GET", "/proposals?role=reviewer")[0]
+        self.assertEqual(0, summary["reviewed"])
+        self.assertTrue(summary["invalid_review"])
+        self.assertFalse({"scores", "justification", "criteria"}.intersection(summary))
+        self.call("chair", "POST", path + "/decisions", ACCEPT, 409)
+        self.call("reviewer", "POST", path + "/reviews", REVIEW)
+        corrected = self.call("reviewer", "GET", "/proposals?role=reviewer")[0]
+        self.assertEqual(1, corrected["reviewed"])
+        self.assertFalse(corrected["invalid_review"])
+        self.assertEqual(1, self.call("chair", "GET", path)["completed_reviews"])
+        self.decide(path)
+
     def test_reviewer_directory_recusal_visibility_and_replacement(self):
         path = self.submitted()
         self.call("reviewer", "GET", path, code=403)

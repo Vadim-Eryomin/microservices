@@ -49,6 +49,36 @@ def start(stack, cmd, cwd, env, url):
     raise RuntimeError("Readiness timeout")
 
 
+def launch_nginx(stack, temp, auth, cfp, ui, env):
+    """Keep production routing, access controls and CSP in the browser test."""
+    host = "127.0.0.1:"
+    docs = port()
+    gateway = (ROOT / "frontend/nginx.conf").read_text()
+    for source, target in (
+        ("listen 80;", f"listen {host}{ui};"),
+        ("listen 8000;", f"listen {host}{docs};"),
+        ("cfp:8000", host + cfp),
+        ("identity:8001", host + auth),
+        ("/usr/share/nginx/html", str(UI / "dist")),
+    ):
+        gateway = gateway.replace(source, target)
+    (temp / "logs").mkdir()
+    config = temp / "gateway.conf"
+    config.write_text(
+        "worker_processes 1; events { worker_connections 128; } http { "
+        "types { text/html html; text/css css; text/javascript js; font/woff2 woff2; }\n"
+        + gateway
+        + "\n}\n"
+    )
+    args = [env["CFP_TEST_NGINX"], "-p", str(temp), "-c", str(config)]
+    subprocess.run([*args, "-t"], check=True, cwd=temp)
+    url = "http://" + host + ui
+    start(stack, [*args, "-g", "daemon off;"], temp, env, url)
+    with urlopen("http://" + host + docs + "/docs", timeout=5) as response:
+        assert b"openapi.json" in response.read()
+    return url
+
+
 def launch(stack):
     temp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
     auth, cfp, ui = port(), port(), port()
@@ -64,6 +94,7 @@ def launch(stack):
         "DATABASE_PATH": str(temp / "cfp.sqlite3"),
         "SHARD_1_PATH": str(temp / "second.sqlite3"),
         "APP_ENV": "development",
+        "ACCESS_TOKEN_MINUTES": "30",
         "KAFKA_BOOTSTRAP_SERVERS": "",
         "REDIS_URL": os.environ.get("CFP_TEST_REDIS_URL", ""),
         "CATALOG_URL": "",
@@ -89,6 +120,8 @@ def launch(stack):
             env,
             base + p + "/health/ready",
         )
+    if os.getenv("CFP_TEST_NGINX"):
+        return launch_nginx(stack, temp, auth, cfp, ui, env)
     start(
         stack,
         [
@@ -147,6 +180,16 @@ def journey(browser, url):
         return page
 
     admin = visit("/register")
+    if os.getenv("CFP_TEST_NGINX"):
+        for prefix in ("/api", "/auth"):
+            assert admin.request.get(url + prefix + "/openapi.json").json()["paths"]
+            assert admin.request.get(url + prefix + "/docs").ok
+        assert admin.request.post(url + "/auth/internal/names", data=[]).status == 404
+        assert admin.request.get(url + "/api/proposals").status == 401
+        print(
+            "PASSED: nginx, both docs, OpenAPI and internal route protection",
+            flush=True,
+        )
     signup(admin, "admin", "Вера Орлова")
     see(admin, "Администраторы платформы")
     coord = visit("/register")

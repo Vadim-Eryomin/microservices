@@ -7,6 +7,7 @@ import { Failure, Loading, Status } from './ui';
 type Summary = {
   id: string;
   round_id: string;
+  edition_id: string;
   title: string;
   conference: string;
   status: string;
@@ -14,6 +15,7 @@ type Summary = {
   role: string;
   speaker_name: string;
   reviewed?: number;
+  invalid_review?: boolean;
   confirmation_deadline?: string;
 };
 const roles = [
@@ -178,6 +180,13 @@ export function ProposalList() {
                       <span className="follow">
                         <Check size={16} />
                         Оценено
+                      </span>
+                    )}
+                    {reviewer && p.invalid_review && (
+                      <span className="follow">
+                        {p.status === 'in_review' && can(user, 'review.submit', p.edition_id)
+                          ? 'Исправьте рецензию'
+                          : 'Рецензия не засчитана'}
                       </span>
                     )}
                   </div>

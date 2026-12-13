@@ -571,7 +571,9 @@ class CFP:
         for row in rows:
             scores = self._stored_scores(row["scores"])
             valid = self._review_problem(scores, row["justification"], criteria) is None
-            result.append({**dict(row), "scores": scores, "counted": bool(row["counted"]) and valid})
+            result.append(
+                {**dict(row), "scores": scores, "counted": bool(row["counted"]) and valid}
+            )
         return result
 
     def _completed(self, pid):

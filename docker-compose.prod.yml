@@ -1,0 +1,17 @@
+# Apply together with docker-compose.yml behind an HTTPS reverse proxy.
+services:
+  cfp:
+    environment:
+      APP_ENV: production
+      CATALOG_URL: ${CATALOG_URL:?Supply the HTTPS catalog endpoint}
+      PROGRAM_URL: ${PROGRAM_URL:?Supply the HTTPS program endpoint}
+      PROGRAM_TOKEN: ${PROGRAM_TOKEN:?Supply a program credential}
+      CRM_URL: ${CRM_URL:?Supply the HTTPS CRM endpoint}
+      CRM_TOKEN: ${CRM_TOKEN:?Supply a CRM credential}
+      MAIL_URL: ${MAIL_URL:?Supply the HTTPS mail endpoint}
+      MAIL_TOKEN: ${MAIL_TOKEN:?Supply a mail credential}
+      DEMO_EMAIL_FAIL: "0"
+      DEMO_PROGRAM_FAIL: "0"
+      DEMO_CRM_FAIL: "0"
+  kafka-ui:
+    profiles: [diagnostics]

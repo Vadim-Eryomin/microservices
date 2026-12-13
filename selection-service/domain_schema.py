@@ -127,21 +127,47 @@ def initialize(db: sqlite3.Connection) -> None:
 
 
 def _restore_submission_evidence(db: sqlite3.Connection) -> None:
-    # Also repair databases that have already received the generic migration
-    # step. A withdrawal by itself cannot distinguish a draft from a submission.
-    db.execute("""WITH submissions AS (
-            SELECT MIN(rowid) AS first_event FROM outbox
-            WHERE kind='talk.submitted' AND json_valid(payload)
-            GROUP BY json_extract(payload,'$.proposal_id'))
+    # In v1 an edit could return a submitted proposal to draft. Only an
+    # explicit (proposal, version) pair proves that snapshot was submitted.
+    submissions = """WITH submissions AS (
+        SELECT e.rowid AS seq,e.id,e.created_at,
+               json_extract(e.payload,'$.proposal_id') AS pid,
+               json_extract(e.payload,'$.version') AS version
+        FROM outbox e WHERE e.kind='talk.submitted' AND CASE WHEN json_valid(e.payload)
+            THEN json_type(e.payload,'$.proposal_id')='text'
+             AND json_type(e.payload,'$.version')='integer'
+             AND json_extract(e.payload,'$.version')>0 ELSE 0 END
+    ) """
+    # Earlier upgrades guessed the current version when an event omitted it.
+    # Keep the audit trail without relying on unverified markers for access.
+    db.execute(
+        submissions
+        + """
+        UPDATE saga_steps SET step='legacy_unverified' WHERE step='legacy_submitted'
+        AND NOT EXISTS (SELECT 1 FROM submissions e WHERE e.id=saga_steps.event_id
+            AND e.pid=saga_steps.proposal_id AND e.version=saga_steps.version)"""
+    )
+    db.execute(
+        submissions
+        + """
+        INSERT OR IGNORE INTO sagas(proposal_id,state,updated_at)
+        SELECT id,'draft',updated_at FROM proposals
+        WHERE status='draft' AND id IN (SELECT pid FROM submissions)"""
+    )
+    db.execute(
+        submissions
+        + """, first_events AS (
+            SELECT MIN(seq) AS first_event FROM submissions GROUP BY pid,version)
         INSERT INTO saga_steps(proposal_id,version,step,state,event_id,created_at)
-        SELECT p.id,COALESCE(json_extract(e.payload,'$.version'),p.version),
-               'legacy_submitted',s.state,e.id,e.created_at
-        FROM submissions x JOIN outbox e ON e.rowid=x.first_event
-        JOIN proposals p ON p.id=json_extract(e.payload,'$.proposal_id')
-        JOIN sagas s ON s.proposal_id=p.id
-        WHERE EXISTS(SELECT 1 FROM saga_steps h WHERE h.proposal_id=p.id AND h.step='migration')
-          AND NOT EXISTS(SELECT 1 FROM saga_steps h WHERE h.proposal_id=p.id
-                         AND h.step IN ('talk.submitted','legacy_submitted'))""")
+        SELECT e.pid,e.version,'legacy_submitted',s.state,e.id,e.created_at
+        FROM first_events x JOIN submissions e ON e.seq=x.first_event
+        JOIN versions v ON v.proposal_id=e.pid AND v.version=e.version
+        JOIN sagas s ON s.proposal_id=e.pid
+        WHERE NOT EXISTS(SELECT 1 FROM saga_steps h
+                         WHERE h.proposal_id=e.pid AND h.version=e.version
+                           AND h.step IN ('talk.submitted','legacy_submitted'))
+        ORDER BY e.seq"""
+    )
 
 
 def _restore_versions(db: sqlite3.Connection) -> None:

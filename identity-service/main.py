@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
@@ -18,7 +19,7 @@ import jwt
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.docs import get_swagger_ui_html
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
 ISSUER = "conference-identity"
@@ -76,6 +77,7 @@ def docs():
 
 
 lock = threading.RLock()
+http_counts: Counter[int] = Counter()
 
 
 class Store:
@@ -167,17 +169,9 @@ def create_token(user: sqlite3.Row) -> str:
     claims = {
         "iss": ISSUER,
         "sub": user["id"],
-        "email": user["email"],
-        "name": user["display_name"],
         "iat": issued,
         "jti": uuid.uuid4().hex,
         "exp": issued + timedelta(minutes=TOKEN_MINUTES),
-        "permissions": [
-            {"name": name, "edition_id": edition}
-            for name, edition in sorted(
-                {(p["name"], p["edition_id"]) for p in permissions_for(user["id"])}
-            )
-        ],
     }
     return jwt.encode(claims, JWT_SECRET, algorithm="HS256")
 
@@ -195,10 +189,17 @@ def bearer(authorization: Annotated[str | None, Header()] = None) -> dict:
             issuer=ISSUER,
             options={"require": ["sub", "exp", "iat"]},
         )
-        claims["digest"] = hashlib.sha256(authorization[7:].encode()).hexdigest()
+        # Older tokens had no jti. Also honor revocations recorded before upgrade.
+        original = hashlib.sha256(authorization[7:].encode()).hexdigest()
+        claims["digest"] = (
+            hashlib.sha256(("session:" + claims["jti"]).encode()).hexdigest()
+            if claims.get("jti")
+            else original
+        )
         with lock:
             if store.get(
-                "SELECT 1 FROM revoked_tokens WHERE digest=?", (claims["digest"],)
+                "SELECT 1 FROM revoked_tokens WHERE digest IN (?,?)",
+                (claims["digest"], original),
             ):
                 raise HTTPException(401, "Сеанс завершён")
             if not store.get("SELECT id FROM users WHERE id=?", (claims["sub"],)):
@@ -627,6 +628,7 @@ async def request_context(request: Request, call_next):
     )
     start = time.monotonic()
     response = await call_next(request)
+    http_counts[response.status_code] += 1
     response.headers["X-Request-ID"] = request_id
     response.headers["Cache-Control"] = "no-store"
     logging.getLogger("uvicorn.error").info(
@@ -642,6 +644,15 @@ async def request_context(request: Request, call_next):
         )
     )
     return response
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+def metrics(claims: Claims):
+    require_group_admin(claims)
+    return "".join(
+        f'identity_http_requests_total{{status="{status}"}} {count}\n'
+        for status, count in sorted(http_counts.copy().items())
+    )
 
 
 @app.get("/registration")

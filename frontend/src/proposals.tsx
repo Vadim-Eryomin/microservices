@@ -318,7 +318,8 @@ function ProposalPage({ path }: { path: string }) {
   const assigned =
     reviewer ||
     (coordinator && proposal.assignments?.some((a) => a.reviewer_id === user.id && a.status === 'assigned'));
-  const reviewing = assigned && status === 'in_review' && allowed('review.submit');
+  const reviewing =
+    assigned && status === 'in_review' && allowed('review.assignment.view') && allowed('review.submit');
   const props: ActionProps = { proposal, busy, run };
 
   if (editing && speaker && allowed('proposal.edit'))

@@ -6,7 +6,9 @@ os.environ["AUTH_DATABASE_PATH"] = ":memory:"
 os.environ["JWT_SECRET"] = secrets.token_urlsafe(48)
 os.environ["BOOTSTRAP_ADMIN_TOKEN"] = secrets.token_urlsafe(48)
 
+import jwt
 from fastapi.testclient import TestClient
+
 from main import app, store
 
 
@@ -160,6 +162,21 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(200, self.client.post("/logout", headers=owner).status_code)
         for path in ("/me", "/admin/groups"):
             self.assertEqual(401, self.client.get(path, headers=owner).status_code)
+
+    def test_minimal_token_and_restricted_metrics(self):
+        admin = self.account(first=True)
+        member = self.account("member")
+        claims = jwt.decode(
+            admin["Authorization"].split()[1],
+            os.environ["JWT_SECRET"],
+            algorithms=["HS256"],
+            issuer="conference-identity",
+        )
+        self.assertEqual({"iss", "sub", "iat", "exp", "jti"}, set(claims))
+        self.assertEqual(403, self.client.get("/metrics", headers=member).status_code)
+        response = self.client.get("/metrics", headers=admin)
+        self.assertIn('identity_http_requests_total{status="201"}', response.text)
+        self.assertNotIn(claims["sub"], response.text)
 
     def test_requests_grants_revocation_and_protected_group(self):
         owner = self.account(first=True)

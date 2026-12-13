@@ -9,8 +9,9 @@ from typing import Annotated
 
 import httpx
 import jwt
-from cfp import DomainError, Principal
 from fastapi import Depends, Header, HTTPException, Request
+
+from cfp import DomainError, Principal
 
 JWT_SECRET = os.getenv("JWT_SECRET", "")
 if len(JWT_SECRET) < 32 or JWT_SECRET.startswith("replace-"):
@@ -135,7 +136,7 @@ class Catalog:
                 or not httpx.URL(self.url).host
             ):
                 raise RuntimeError("Set an HTTPS CATALOG_URL for production")
-            if not os.getenv("KAFKA_BOOTSTRAP_SERVERS"):
+            if not os.getenv("KAFKA_BOOTSTRAP_SERVERS", "").strip():
                 raise RuntimeError("Configure Kafka for production")
         self.path = Path(
             os.getenv("CATALOG_FILE", Path(__file__).with_name("catalog.json"))

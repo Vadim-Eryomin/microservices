@@ -1,9 +1,63 @@
-# Testing
+# Проверка приложения
 
-Selection domain tests: from `selection-service/`, run `python -m unittest discover -s tests -v`.
+Из корня `microservices` на Linux с Bash и `uv` запустите
 
-Identity HTTP tests: from the built project, run `docker run --rm -v "$PWD/identity-service/tests:/tests" -w /app agents-identity:latest python -m unittest discover -s /tests -v` (from `microservices/`).
+```bash
+./scripts/check.sh
+```
 
-Automated tests cover reviewer self-review rejection, direct access denial, conflict-of-interest blocking, complete review validation, post-deadline revision approval and re-review, decision persistence across email failure and independent retry, confirmation expiry, durable outbox retry with idempotent demo slot release and organizer notification, and hiding committee-only content from speakers.
+Скрипт собирает клиент в `.local/website` с TypeScript, проверяет Python через Ruff, запускает наборы unittest по отдельности, устанавливает headless Chromium и выполняет [сквозной сценарий](../tests/e2e.py). Для браузера требуются его системные библиотеки. В конце скрипт проверяет базовую конфигурацию Compose при наличии CLI. Серверы теста запускаются на свободных локальных портах. Базы и ключи временные, рабочий `.env` тестам не требуется.
 
-The React Admin production build and Compose startup have been verified. A routed HTTP smoke check covers unauthenticated public rounds, registration/login, group creation, denial without JWT, and an authorized API command. Browser end-to-end, load, migration rollback, and real provider tests are not included. Domain tests use isolated SQLite memory databases; identity tests use a temporary SQLite file. External dependencies are demonstrative adapters only.
+Без переменных подключения тесты настоящих Redis и Kafka помечаются skipped. Чтобы включить оба теста, укажите адреса доступных **тестовых** экземпляров. Например, для проверки использовались
+
+```bash
+CFP_TEST_REDIS_URL=redis://127.0.0.1:16379/4 \
+CFP_TEST_KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:19092 \
+./scripts/check.sh
+```
+
+Эти порты относились к автономным процессам. В Compose Redis и Kafka доступны во внутренних сетях. Интеграционный тест Kafka создаёт уникальные временные топики, читает их и удаляет при завершении. Не указывайте рабочий брокер. Для независимого прогона тестов API после подготовки окружения
+
+```bash
+(cd identity-service && ../.local/venv/bin/python -m unittest discover -s tests -v)
+(cd selection-service && ../.local/venv/bin/python -m unittest discover -s tests -v)
+```
+
+### Повторная проверка nginx
+
+Задайте `CFP_TEST_NGINX` с абсолютным путём к исполняемому nginx. При запуске через `check.sh` скрипт использует тот же production-бандл, а вместо Vite preview поднимает временный nginx. В конфигурации заменяются адреса, порты и каталог статики. Сохраняются маршруты, политика содержимого и лимиты. Доступность JSON и HTML обеих документаций и закрытие служебного маршрута проверяются до регистрации.
+
+```bash
+CFP_TEST_NGINX="$(command -v nginx)" ./scripts/check.sh
+```
+
+Для сохранения снимков укажите абсолютный путь существующего каталога в `SCREENSHOTS`. Рабочие учётные данные для прогонов не требуются.
+
+## Проверенный результат
+
+| Проверка | Статус | Объём и наблюдение |
+|---|---|---|
+| TypeScript, Vite, Ruff | PASSED | Production-сборка Node.js 22, статическая проверка Python |
+| Identity | PASSED | 5 тестов. Регистрация, ключ администратора, дубликат, актуальные группы, минимальный токен, выход и метрики |
+| Домен и миграции | PASSED | 30 тестов. Полнота, версии, история авторов, рецензии, единственный резерв, сроки, решения, старые данные |
+| HTTP и границы доступа | PASSED | 15 HTTP-тестов и 7 граничных. Включены 401/403/409, чужие заявки, устаревшие версии, соавторы, проверка обоих шардов, отказ и реальный Redis 7.4.7 |
+| Доставка и интеграции | PASSED | 9 тестов очередей и восстановления, 6 контрактных тестов HTTPS через MockTransport и 1 интеграционный тест Kafka 4.1.1 |
+| Chromium и оба API | PASSED | Регистрация, выдача доступа, открытие раунда, черновик, подача, назначение, два обсуждения, оценка, публикация, подтверждение, отказ, освобождение и уведомление |
+| Сеанс и мобильная вёрстка | PASSED | С истёкшим токеном по 8,5 секунды на публичной странице и регистрации без перехода на вход. Запрос закрытой страницы перешёл на вход. Снимки семи экранов на ширинах 320, 390, 768 и 1366 пикселей без горизонтальной прокрутки |
+| nginx 1.30 | PASSED | Проверка синтаксиса и повтор сквозного сценария с реальной конфигурацией прокси на временных портах |
+| Зависимости | PASSED | `npm audit` и `pip-audit` по предварительно разрешённому списку Python-зависимостей не сообщили об известных проблемах на момент проверки |
+| Чистая распаковка | PASSED | Повтор сборки, 73 серверных теста, Chromium, обе готовности, запуск и остановка с освобождением портов |
+| Compose | PASSED | Проверены конфигурации development и production и наличие тегов базовых образов в реестрах. Пустые значения шлюзов блокируют production, Kafka UI выключен по умолчанию в production |
+| Сборка и запуск контейнеров, Kafka UI | BLOCKED | Docker daemon не установил правила NAT PREROUTING на этой машине |
+| Реальные Каталог, Программа, CRM и почта, внешний HTTPS | NOT RUN | Не предоставлены рабочие адреса, ключи и домен. Проверялся контракт локальных адаптеров |
+| Нагрузочная проверка и восстановление рабочей площадки | NOT RUN | Нет согласованной нагрузки и целевой инфраструктуры |
+
+В итоговом серверном прогоне 73 теста без пропусков. [Протокол](../reports/checks.txt) содержит выдержки из вывода. Первая проверка нового теста Redis выявила, что изоляция HTTP-окружения очищает тестовый адрес. Адрес считывается до изоляции, после исправления тест проверяет реальный TTL, отзыв назначения и разделение результатов. Предупреждение Starlette о переходе тестового клиента с httpx и выбор резервной сборки Chromium для Linux не остановили выполнение.
+
+## Критические сценарии
+
+1. Автор и соавтор любой версии не оценивают свою заявку. Чужой прямой URL, невыданные права и снятое назначение проверяются в [HTTP-тестах](tests/test_http.py). Закрытые сообщения, ранние черновики и чужие имена отсутствуют в ответах.
+2. [Тест доставки](tests/test_delivery.py) имитирует сбой Программы и перезапуск. События остаются в БД, отказ обрабатывается после подтверждения, слот освобождается, организатор видит уведомление. [Тест Kafka](tests/test_delivery_kafka.py) проверяет передачу через брокер, повтор, порядок и DLQ.
+3. При отказе почты решение остаётся в кабинете. Ошибка, число попыток и повтор доступны ПК. Повтор не создаёт второе решение или письмо. [Тесты шлюзов](tests/test_delivery_https.py) проверяют тайм-аут, квитанции и сохранение ключа операции.
+
+Полное описание ручной демонстрации есть в [README](../README.md) и [EVENTS.md](EVENTS.md).
