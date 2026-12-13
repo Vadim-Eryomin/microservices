@@ -1,152 +1,441 @@
-import { Datagrid, DateField, FunctionField, List, Show, TextField, useDataProvider, useNotify, useRecordContext, useRefresh } from 'react-admin';
-import { Alert, Box, Button, Card, CardContent, Divider, FormControl, InputLabel, MenuItem, Select, Stack, TextField as MuiTextField, Typography } from '@mui/material';
-import { useState } from 'react';
-import { dataProvider } from './provider';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
+import {
+  ArrowDown,
+  CalendarClock,
+  Check,
+  CircleCheck,
+  Info,
+  Pencil,
+  RefreshCw,
+  Send,
+  User,
+} from 'lucide-react';
+import { api, can, dateTime, useUser, type Round } from './api';
+import { Failure, Loading, Status } from './ui';
+import { Discussion, ProposalText, RevisionDiff, Versions } from './proposal-content';
+import { DecisionActions, Decisions, Delivery } from './proposal-decisions';
+import { ProposalEditor } from './proposal-editor';
+import {
+  BackLink,
+  ConfirmAction,
+  fields,
+  isOpen,
+  missingFields,
+  type ActionProps,
+  type Command,
+  type Proposal,
+} from './proposal-model';
+import { Assignments, ReviewerActions, Reviews } from './proposal-reviews';
+import './proposal.css';
 
-const statusLabel: Record<string, string> = {
-  draft: 'Черновик', submitted: 'Подана', in_review: 'На рецензии', withdrawn: 'Отозвана',
-  accepted: 'Принята', rejected: 'Отклонена', revision_requested: 'Нужна доработка',
-  revision_pending: 'Доработка на согласовании', confirmed: 'Подтверждена',
-  declined: 'Отказ до подтверждения', declined_after_confirmation: 'Отказ после подтверждения',
-  not_confirmed: 'Срок подтверждения истёк',
-};
-
-function StatusField({ label: _label }: { label?: string }) {
-  const record = useRecordContext<{ status?: string }>();
-  const value = record?.status || '';
-  return <span className={`status-pill status-${value}`}>{statusLabel[value] || value}</span>;
-}
-
-export function ProposalList() {
-  return <List perPage={25} sort={{ field: 'created_at', order: 'DESC' }}>
-    <Datagrid rowClick="show" bulkActionButtons={false}>
-      <TextField source="id" label="ID заявки" />
-      <FunctionField label="Доклад" render={(record: any) => record.current_version?.title || '—'} />
-      <TextField source="speaker_id" label="Спикер" />
-      <StatusField label="Статус" />
-      <FunctionField label="Версия" render={(record: any) => `v${record.version}`} />
-      <DateField source="updated_at" showTime label="Обновлена" />
-    </Datagrid>
-  </List>;
-}
-
-function ProposalCommands() {
-  const record = useRecordContext<any>();
-  const provider = useDataProvider() as typeof dataProvider;
-  const notify = useNotify();
-  const refresh = useRefresh();
-  const [reviewer, setReviewer] = useState('');
-  const [outcome, setOutcome] = useState('accepted');
-  const [feedback, setFeedback] = useState('');
-  const [busy, setBusy] = useState(false);
-  if (!record) return null;
-
-  async function run(path: string, body?: unknown, method = 'POST') {
-    setBusy(true);
+function useResource<T>(path: string) {
+  const [data, setData] = useState<T>();
+  const [failure, setFailure] = useState('');
+  const [loading, setLoading] = useState(true);
+  const request = useRef(0);
+  const refresh = useCallback(async () => {
+    const current = ++request.current;
+    setLoading(true);
+    setFailure('');
     try {
-      await provider.command(path, method, body);
-      notify('Изменение сохранено', { type: 'success' });
-      refresh();
-    } catch (error) {
-      notify(error instanceof Error ? error.message : 'Не удалось выполнить действие', { type: 'error' });
-    } finally { setBusy(false); }
+      const result = await api<T>(path);
+      if (request.current === current) setData(result);
+    } catch (reason) {
+      if (request.current === current) {
+        setData(undefined);
+        setFailure(reason instanceof Error ? reason.message : 'Не удалось получить данные.');
+      }
+    } finally {
+      if (request.current === current) setLoading(false);
+    }
+  }, [path]);
+  useEffect(() => {
+    void refresh();
+    return () => {
+      request.current++;
+    };
+  }, [refresh]);
+  return { data, failure, loading, refresh };
+}
+
+export function NewProposal({ round }: { round: Round }) {
+  const user = useUser();
+  const navigate = useNavigate();
+  if (!isOpen(round) || !can(user, 'proposal.submit', round.edition_id)) {
+    return (
+      <div className="proposal-page stack">
+        <BackLink />
+        <section className="panel proposal-section">
+          <h1>Подача недоступна</h1>
+          <p>{isOpen(round) ? 'Для этого выпуска нужен доступ спикера.' : 'Приём заявок закрыт.'}</p>
+        </section>
+      </div>
+    );
   }
-
-  return <Stack spacing={2} className="command-panel">
-    {['submitted', 'in_review'].includes(record.status) && <Card variant="outlined"><CardContent>
-      <Typography variant="h6" sx={{ mb: 1 }}>Назначить рецензента</Typography>
-      <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
-        <MuiTextField size="small" label="ID рецензента" value={reviewer} onChange={event => setReviewer(event.target.value)} />
-        <Button variant="contained" disabled={!reviewer || busy} onClick={() => run(`/proposals/${record.id}/assignments`, { reviewer_id: reviewer })}>Назначить</Button>
-        <Button disabled={!reviewer || busy} onClick={() => run(`/proposals/${record.id}/assignments/${encodeURIComponent(reviewer)}`, undefined, 'DELETE')}>Снять назначение</Button>
-      </Stack>
-    </CardContent></Card>}
-    {record.status === 'revision_pending' && <Card variant="outlined"><CardContent>
-      <Typography variant="h6" sx={{ mb: 1 }}>Согласование новой версии</Typography>
-      <Stack direction="row" spacing={1}>
-        <Button variant="contained" disabled={busy} onClick={() => run(`/proposals/${record.id}/revision-approval`, { approved: true })}>Одобрить и отправить на рецензирование</Button>
-        <Button color="error" disabled={busy} onClick={() => run(`/proposals/${record.id}/revision-approval`, { approved: false })}>Отклонить правку</Button>
-      </Stack>
-    </CardContent></Card>}
-    {['submitted', 'in_review'].includes(record.status) && <Card variant="outlined"><CardContent>
-      <Typography variant="h6" sx={{ mb: 1 }}>Решение программного комитета</Typography>
-      <Stack spacing={1.5}>
-        <FormControl size="small"><InputLabel>Решение</InputLabel><Select label="Решение" value={outcome} onChange={event => setOutcome(event.target.value)}>
-          <MenuItem value="accepted">Принять</MenuItem><MenuItem value="rejected">Отклонить</MenuItem><MenuItem value="revision_requested">Запросить доработку</MenuItem>
-        </Select></FormControl>
-        <MuiTextField label="Обратная связь спикеру" multiline minRows={2} value={feedback} onChange={event => setFeedback(event.target.value)} />
-        <Box><Button variant="contained" color="secondary" disabled={busy} onClick={() => run(`/proposals/${record.id}/decisions`, { outcome, speaker_feedback: feedback })}>Зафиксировать решение</Button></Box>
-      </Stack>
-    </CardContent></Card>}
-  </Stack>;
+  return (
+    <ProposalEditor
+      key={round.id}
+      round={round}
+      onCancel={() => navigate('/proposals')}
+      onSaved={(id, notice, error) =>
+        navigate(`/proposals/${id}/show`, { replace: true, state: { notice, error } })
+      }
+    />
+  );
 }
 
-function RetryMailButton({ id }: { id: string }) {
-  const provider = useDataProvider() as typeof dataProvider;
-  const notify = useNotify();
-  const refresh = useRefresh();
-  const [busy, setBusy] = useState(false);
-  return <Button size="small" disabled={busy} onClick={async () => {
-    setBusy(true);
-    try { await provider.command(`/notifications/${id}/retry`); notify('Отправка письма выполнена', { type: 'success' }); refresh(); }
-    catch (error) { notify(error instanceof Error ? error.message : 'Не удалось отправить письмо', { type: 'error' }); }
-    finally { setBusy(false); }
-  }}>Повторить письмо</Button>;
-}
+function SpeakerActions({ proposal, busy, run, onEdit }: ActionProps & { onEdit: () => void }) {
+  const user = useUser();
+  const { status, round, confirmation_deadline: deadline, changes_locked: locked } = proposal;
+  const path = `/api/proposals/${proposal.id}`;
+  const allowed = (permission: string) => can(user, permission, round.edition_id);
+  const open = isOpen(round);
+  const draft = status === 'draft';
+  const review = ['submitted', 'in_review', 'revision_requested'].includes(status);
+  const edit = !locked && ((draft && open) || review) && allowed('proposal.edit');
+  const withdraw =
+    !locked && (draft || review || status === 'revision_pending') && allowed('proposal.withdraw');
+  const missing = missingFields(proposal.current_version);
+  const ready =
+    draft &&
+    open &&
+    !missing.length &&
+    proposal.current_version.authors.includes(user.id) &&
+    allowed('proposal.submit');
+  const expired = status === 'accepted' && deadline && Date.parse(deadline) <= Date.now();
+  const accepted = status === 'accepted' && !expired;
+  const confirmed = status === 'confirmed';
 
-function ProposalContent() {
-  const record = useRecordContext<any>();
-  if (!record) return null;
-  const current = record.current_version || {};
-  const prior = record.versions?.find((version: any) => version.version === current.version - 1);
-  return <Stack spacing={2}>
-    <Alert severity="info">Версия {current.version}. Текст для ПК хранится отдельно от публичного описания.</Alert>
-    {record.status === 'revision_pending' && prior && <Card variant="outlined"><CardContent>
-      <Typography variant="h6" sx={{ fontWeight: 800, mb: 1 }}>Сравнение версий перед согласованием</Typography>
-      <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>Слева — версия, которую рецензировали; справа — предложенная правка.</Typography>
-      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 2 }}>
-        {[{ label: `До · v${prior.version}`, version: prior }, { label: `Предложение · v${current.version}`, version: current }].map(({ label, version }) => <Box key={label} sx={{ p: 2, border: '1px solid #e8ecf3', borderRadius: 2, bgcolor: '#fafbfe' }}>
-          <Typography variant="overline" color="primary">{label}</Typography>
-          <Typography variant="subtitle1" sx={{ fontWeight: 800, mt: 1 }}>{version.title}</Typography>
-          <Typography variant="subtitle2" sx={{ mt: 1 }}>Аннотация</Typography><Typography variant="body2">{version.abstract}</Typography>
-          <Typography variant="subtitle2" sx={{ mt: 1 }}>Публичное описание</Typography><Typography variant="body2">{version.public_description}</Typography>
-          <Typography variant="subtitle2" sx={{ mt: 1 }}>Материалы для ПК</Typography><Typography variant="body2">{version.committee_notes || 'Не указаны'}</Typography>
-          <Typography variant="subtitle2" sx={{ mt: 1 }}>Авторы</Typography><Typography variant="body2">{(version.authors || []).join(', ')}</Typography>
-        </Box>)}
-      </Box>
-    </CardContent></Card>}
-    <Card variant="outlined"><CardContent>
-      <Typography variant="overline" color="primary">ЗАЯВКА</Typography>
-      <Typography variant="h5" sx={{ fontWeight: 800, mb: 1 }}>{current.title}</Typography>
-      <Typography color="text.secondary" sx={{ mb: 1 }}>Спикер: {record.speaker_id} · Статус: {statusLabel[record.status] || record.status}</Typography>
-      <Divider sx={{ my: 2 }} />
-      <Typography variant="subtitle2">Аннотация</Typography><Typography sx={{ mb: 2 }}>{current.abstract}</Typography>
-      <Typography variant="subtitle2">Публичное описание</Typography><Typography sx={{ mb: 2 }}>{current.public_description}</Typography>
-      <Typography variant="subtitle2">Материалы для ПК</Typography><Typography>{current.committee_notes || 'Не указаны'}</Typography>
-      <Typography variant="subtitle2" sx={{ mt: 2 }}>Авторы</Typography><Typography>{(current.authors || []).join(', ')}</Typography>
-    </CardContent></Card>
-    <Card variant="outlined"><CardContent>
-      <Typography variant="h6" sx={{ mb: 1 }}>Рецензии</Typography>
-      {record.reviews?.length ? record.reviews.map((review: any, index: number) => <Box key={`${review.reviewer_id}-${review.version}-${index}`} sx={{ mb: 2 }}>
-        <Typography sx={{ fontWeight: 700 }}>{review.reviewer_id} · версия {review.version}</Typography>
-        <Typography variant="body2">{JSON.stringify(review.scores)}</Typography><Typography>{review.justification}</Typography>
-      </Box>) : <Typography color="text.secondary">Рецензий пока нет.</Typography>}
-    </CardContent></Card>
-    <Card variant="outlined"><CardContent>
-      <Typography variant="h6" sx={{ mb: 1 }}>Обсуждение</Typography>
-      {record.messages?.length ? record.messages.map((message: any, index: number) => <Box key={index} sx={{ mb: 1 }}><Typography variant="caption">Версия {message.version} · {message.visibility}</Typography><Typography>{message.body}</Typography></Box>) : <Typography color="text.secondary">Сообщений пока нет.</Typography>}
-    </CardContent></Card>
-    <Card variant="outlined"><CardContent>
-      <Typography variant="h6" sx={{ mb: 1 }}>Решения</Typography>
-      {record.decisions?.length ? record.decisions.map((decision: any, index: number) => <Stack key={index} direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', mb: 1 }}>
-        <Typography>{statusLabel[decision.outcome] || decision.outcome} · {decision.speaker_feedback || 'Без обратной связи'}</Typography>
-        <RetryMailButton id={decision.id} />
-      </Stack>) : <Typography color="text.secondary">Решений пока нет.</Typography>}
-    </CardContent></Card>
-    <ProposalCommands />
-  </Stack>;
+  const hints: Record<string, string> = {
+    draft: !open
+      ? 'Приём заявок закрыт.'
+      : missing.length
+        ? 'Заполните недостающие поля и подайте заявку до конца приёма.'
+        : 'Заявка готова к подаче. Проверьте текст и отправьте его комитету.',
+    submitted: 'Комитет получил заявку. Следующий шаг — назначение рецензентов.',
+    in_review: 'Рецензенты оценивают доклад. Вопросы и ответы появятся в обсуждении.',
+    revision_requested:
+      'Комитет попросил доработать заявку. Учтите комментарий и отправьте правки на согласование.',
+    revision_pending: 'Комитет рассматривает правки. Согласованная версия сохранена в истории.',
+    accepted: expired
+      ? 'Срок подтверждения истёк.'
+      : 'Доклад принят. Подтвердите участие, чтобы он вошёл в программу.',
+    confirmed: 'Участие подтверждено. Если планы изменятся, сообщите об отказе.',
+    not_confirmed: 'Срок подтверждения прошёл. Место в программе освобождено.',
+    rejected: 'Доклад не вошёл в программу этого выпуска.',
+    declined: 'Вы отказались от участия.',
+    declined_after_confirmation:
+      'Ваш отказ зарегистрирован. Место в программе будет доступно другим спикерам.',
+    withdrawn: 'Заявка отозвана. Комитет больше её не рассматривает.',
+  };
+  return (
+    <section className="panel proposal-section">
+      <h2>{accepted || confirmed ? 'Участие в программе' : 'Статус заявки'}</h2>
+      <p>{locked ? 'Изменения временно недоступны. Результат появится в кабинете.' : hints[status]}</p>
+      {draft && open && missing.length > 0 && (
+        <p className="proposal-caption">
+          Осталось заполнить {missing.map((key) => fields[key].toLowerCase()).join(', ')}.
+        </p>
+      )}
+      {draft && open && !edit && !ready && (
+        <p className="proposal-warning">Попросите организаторов дать вам право на редактирование заявки.</p>
+      )}
+      {accepted && deadline && (
+        <p className="proposal-line">
+          <CalendarClock size={17} />
+          Подтвердите до {dateTime(deadline)}
+        </p>
+      )}
+      {!locked && open && (draft || review) && (
+        <p className="proposal-line">
+          <CalendarClock size={17} />
+          Приём до {dateTime(round.deadline)}
+        </p>
+      )}
+      {ready && (
+        <button
+          className="btn primary"
+          disabled={busy}
+          onClick={() =>
+            run({
+              path: `${path}/submit`,
+              success: 'Заявка подана.',
+            })
+          }
+        >
+          <Send size={17} />
+          Подать заявку
+        </button>
+      )}
+      {edit && (
+        <button className={ready ? 'btn' : 'btn primary'} disabled={busy} onClick={onEdit}>
+          <Pencil size={17} />
+          {!open ? 'Предложить правки' : 'Редактировать'}
+        </button>
+      )}
+      {withdraw && (
+        <ConfirmAction
+          label="Отозвать заявку"
+          confirm="Отозвать"
+          busy={busy}
+          detail="Отозвать заявку? Возобновить её рассмотрение будет нельзя."
+          onConfirm={() => run({ path: `${path}/withdraw`, success: 'Заявка отозвана.' })}
+        />
+      )}
+      {accepted && allowed('participation.confirm') && (
+        <button
+          className="btn primary"
+          disabled={busy}
+          onClick={() =>
+            run({
+              path: `${path}/confirm`,
+              success: 'Участие подтверждено.',
+            })
+          }
+        >
+          <Check size={18} />
+          Подтвердить участие
+        </button>
+      )}
+      {(accepted || confirmed) && allowed('participation.decline') && (
+        <ConfirmAction
+          label="Отказаться от участия"
+          confirm="Подтвердить отказ"
+          busy={busy}
+          detail={
+            confirmed
+              ? 'Место в программе будет освобождено. Организаторы получат уведомление об отказе.'
+              : 'Ваш доклад не войдёт в программу. Подтвердить участие позднее не получится.'
+          }
+          onConfirm={() => run({ path: `${path}/decline`, success: 'Отказ от участия зарегистрирован.' })}
+        />
+      )}
+    </section>
+  );
 }
 
 export function ProposalShow() {
-  return <Show><ProposalContent /></Show>;
+  const { pid = '' } = useParams();
+  const user = useUser();
+  const { search } = useLocation();
+  const role = new URLSearchParams(search).get('role') === 'reviewer' ? '?role=reviewer' : '';
+  return (
+    <ProposalPage
+      key={`${user.id}-${pid}${role}`}
+      path={`/api/proposals/${encodeURIComponent(pid)}${role}`}
+    />
+  );
+}
+
+function ProposalPage({ path }: { path: string }) {
+  const user = useUser();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { data: proposal, failure, loading, refresh } = useResource<Proposal>(path);
+  const [editing, setEditing] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [left, setLeft] = useState(false);
+  const [notice, setNotice] = useState<string>(location.state?.notice || '');
+  const [error, setError] = useState<string>(location.state?.error || '');
+  const busy = loading || pending;
+
+  useEffect(() => {
+    if (location.state?.notice || location.state?.error)
+      navigate(location.pathname, { replace: true, state: null });
+  }, [location, navigate]);
+
+  useEffect(() => {
+    if (!proposal || busy || editing || left) return;
+    const deadline =
+      proposal.status === 'accepted'
+        ? proposal.confirmation_deadline
+        : proposal.round.status === 'open'
+          ? proposal.round.deadline
+          : null;
+    const remaining = deadline ? Date.parse(deadline) - Date.now() : 0;
+    const delivering =
+      proposal.notifications?.some((item) => item.status === 'pending') ||
+      ['notifying', 'releasing_slot', 'notifying_release'].includes(proposal.saga?.state ?? '');
+    const delay = delivering ? 6000 : remaining > 0 ? Math.min(remaining + 500, 2_147_483_647) : 0;
+    if (!delay) return;
+    const timer = window.setTimeout(refresh, delay);
+    return () => window.clearTimeout(timer);
+  }, [proposal, busy, editing, left, refresh]);
+
+  async function run({ path, method = 'POST', body, success, leave }: Command) {
+    if (busy) return false;
+    setPending(true);
+    setNotice('');
+    setError('');
+    try {
+      await api(path, method, body);
+      if (leave) setLeft(true);
+      else await refresh();
+      setNotice(success);
+      return true;
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Не удалось выполнить действие.');
+      return false;
+    } finally {
+      setPending(false);
+    }
+  }
+
+  if (left)
+    return (
+      <div className="proposal-page stack">
+        <BackLink />
+        <p className="notice" role="status">
+          {notice}
+        </p>
+      </div>
+    );
+  if (failure)
+    return (
+      <div className="proposal-page stack">
+        <BackLink />
+        <Failure error={failure} retry={refresh} />
+      </div>
+    );
+  if (!proposal) return <Loading />;
+
+  const { role, round, current_version: current, names, speaker_id, status, version } = proposal;
+  const allowed = (permission: string) => can(user, permission, round.edition_id);
+  const speaker = role === 'speaker' && speaker_id === user.id && allowed('proposal.submit');
+  const author = speaker_id === user.id || proposal.versions.some((v) => v.authors.includes(user.id));
+  const coordinator = role === 'coordinator' && !author && allowed('proposal.manage');
+  const reviewer = role === 'reviewer' && !author && allowed('review.assignment.view');
+  if (!speaker && !coordinator && !reviewer)
+    return (
+      <div className="proposal-page stack">
+        <BackLink />
+        <p className="error" role="alert">
+          У вас нет доступа к этой заявке.
+        </p>
+      </div>
+    );
+  const assigned =
+    reviewer ||
+    (coordinator && proposal.assignments?.some((a) => a.reviewer_id === user.id && a.status === 'assigned'));
+  const reviewing = assigned && status === 'in_review' && allowed('review.submit');
+  const props: ActionProps = { proposal, busy, run };
+
+  if (editing && speaker && allowed('proposal.edit'))
+    return (
+      <ProposalEditor
+        proposal={proposal}
+        round={round}
+        onCancel={() => {
+          setEditing(false);
+          window.scrollTo(0, 0);
+        }}
+        onSaved={(_id, result, failure) => {
+          setNotice(result);
+          setError(failure || '');
+          setEditing(false);
+          void refresh();
+          window.scrollTo(0, 0);
+        }}
+      />
+    );
+
+  return (
+    <div className="proposal-page stack">
+      <div className="proposal-between">
+        <BackLink />
+        <button
+          className="btn small"
+          disabled={busy}
+          onClick={() => {
+            setNotice('');
+            setError('');
+            void refresh();
+          }}
+        >
+          <RefreshCw size={15} />
+          Обновить
+        </button>
+      </div>
+      <header className="proposal-head">
+        <div className="actions">
+          <Status status={status} />
+          <span className="proposal-caption">{round.title}</span>
+        </div>
+        <h1>{current.title || 'Без названия'}</h1>
+        <div className="proposal-meta">
+          <span>
+            <User size={16} />
+            {names[speaker_id] || (speaker ? user.display_name : 'Спикер')}
+          </span>
+          <span>Версия {version}</span>
+          <span>Обновлено {dateTime(proposal.updated_at)}</span>
+        </div>
+        {(reviewing || (coordinator && status === 'revision_pending' && allowed('decision.manage'))) && (
+          <a className="proposal-shortcut" href="#proposal-actions">
+            {reviewing ? 'К рецензии' : 'К согласованию'}
+            <ArrowDown size={16} />
+          </a>
+        )}
+      </header>
+      {(notice || error) && (
+        <div role={error ? 'alert' : 'status'} className={`proposal-flash ${error ? 'error' : 'notice'}`}>
+          {error ? <Info size={18} /> : <CircleCheck size={18} />}
+          {error || notice}
+          <button
+            type="button"
+            className="proposal-icon-btn"
+            aria-label="Закрыть сообщение"
+            onClick={() => {
+              setError('');
+              setNotice('');
+            }}
+          >
+            ×
+          </button>
+        </div>
+      )}
+      <div className="proposal-grid">
+        <div className={`stack proposal-main${reviewing ? ' proposal-reviewing' : ''}`}>
+          {(speaker || coordinator) && <Decisions {...props} />}
+          {status === 'revision_pending' && <RevisionDiff proposal={proposal} />}
+          <ProposalText proposal={proposal} />
+          {!speaker && <Reviews proposal={proposal} />}
+          <Discussion key={version} {...props} />
+          <Versions proposal={proposal} />
+        </div>
+        <aside className="stack" id="proposal-actions">
+          {speaker && (
+            <SpeakerActions
+              {...props}
+              onEdit={() => {
+                setEditing(true);
+                window.scrollTo(0, 0);
+              }}
+            />
+          )}
+          {reviewing && <ReviewerActions {...props} key={version} />}
+          {reviewer && !reviewing && (
+            <section className="panel proposal-section">
+              <h2>Рецензирование</h2>
+              <p>
+                {status === 'revision_pending'
+                  ? 'Оценка приостановлена до согласования правок.'
+                  : status === 'in_review'
+                    ? 'Вам доступен просмотр заявки.'
+                    : 'Рецензирование завершено. Изменить оценку уже нельзя.'}
+              </p>
+            </section>
+          )}
+          {coordinator && (
+            <>
+              {['submitted', 'in_review'].includes(status) && <Assignments {...props} />}
+              <DecisionActions {...props} key={`${status}-${version}`} />
+              <Delivery proposal={proposal} />
+            </>
+          )}
+        </aside>
+      </div>
+    </div>
+  );
 }

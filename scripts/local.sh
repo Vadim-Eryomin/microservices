@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Standalone development build. Never opens Docker volumes.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+root=$PWD
+command -v uv >/dev/null || { echo "Для локального запуска установите uv."; exit 1; }
+mkdir -p .local
+export UV_CACHE_DIR="${UV_CACHE_DIR:-$root/.local/uv-cache}"
+export NPM_CONFIG_CACHE="${NPM_CONFIG_CACHE:-$root/.local/npm-cache}"
+venv="$root/.local/venv"
+if [[ ! -x "$venv/bin/python" ]]; then uv venv --python 3.11 "$venv"; fi
+uv pip install --python "$venv/bin/python" -r identity-service/requirements.txt -r selection-service/requirements.txt nodejs-wheel==22.20.0
+export PATH="$venv/lib/python3.11/site-packages/nodejs_wheel/bin:$venv/bin:$PATH"
+python scripts/init-env.py
+mkdir -p .local/website
+if ! cmp -s frontend/package-lock.json .local/website/package-lock.json || [[ ! -x .local/website/node_modules/.bin/vite ]]; then
+  cp frontend/package*.json .local/website/
+  (cd .local/website && "$venv/bin/npm" ci --no-fund --no-audit)
+fi
+cp frontend/{index.html,vite.config.ts,tsconfig.json,package.json} .local/website/
+python - <<'PY'
+from pathlib import Path
+import shutil
+source = Path("frontend/src")
+target = Path(".local/website/src")
+if not target.exists():
+    target.mkdir()
+for path in source.iterdir():
+    if path.is_file():
+        shutil.copy2(path, target / path.name)
+PY
+(cd .local/website && "$venv/bin/npm" run build)
+exec python scripts/run-local.py

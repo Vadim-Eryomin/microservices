@@ -3,7 +3,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DATABASE_PATH=/data/cfp.sqlite3
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY cfp.py main.py ./
+COPY *.py catalog.json ./
+COPY schemas/ ./schemas/
 RUN useradd --create-home --uid 10001 app && mkdir /data && chown app:app /data
 USER app
 EXPOSE 8000

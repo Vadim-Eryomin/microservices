@@ -1,0 +1,339 @@
+"""Delivery tests use temporary shard/provider files and the real CFP commands."""
+
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from cfp import CFP, Principal, Store, now
+from delivery import DEAD_LETTER, EVENT, Delivery, _envelope
+from delivery_adapters import CONFIRMED, DECLINED, RELEASED
+from delivery_kafka import KafkaBus
+
+
+def future():
+    return (datetime.now(UTC) + timedelta(days=1)).isoformat()
+
+
+def actor(name, *permissions):
+    return Principal(name, [{"name": p, "edition_id": "*"} for p in permissions])
+
+
+COORD = actor(
+    "chair",
+    "round.manage",
+    "proposal.manage",
+    "decision.manage",
+    "review.assignment.manage",
+    "notification.retry",
+)
+SPEAKER = actor(
+    "speaker", "proposal.submit", "participation.confirm", "participation.decline"
+)
+REVIEWER = actor("reviewer", "review.submit", "review.assignment.view")
+
+
+def confirmed_proposal(app):
+    rid = app.open_round(COORD, "edition", future(), ["quality"], 1, 2)["id"]
+    talk = {
+        "title": "События",
+        "abstract": "Тезисы",
+        "public_description": "Описание",
+        "audience": "Разработчики",
+        "benefit": "Практика",
+        "format": "лекция",
+        "duration_minutes": 40,
+        "language": "ru",
+        "committee_notes": "Committee only",
+    }
+    pid = app.create(SPEAKER, rid, talk)["id"]
+    app.submit(SPEAKER, pid)
+    app.assign(COORD, pid, REVIEWER)
+    app.review(REVIEWER, pid, {"quality": 5}, "Reviewer only")
+    app.close_round(COORD, rid)
+    did = app.decide(COORD, pid, "accepted", "Speaker only")["id"]
+    app.publish(COORD, pid, did)
+    app.confirm(SPEAKER, pid)
+    return pid, did
+
+
+class DeliveryTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(
+            os.environ,
+            APP_ENV="development",
+            KAFKA_BOOTSTRAP_SERVERS="",
+            DEMO_EMAIL_FAIL="0",
+            DEMO_PROGRAM_FAIL="0",
+            DEMO_CRM_FAIL="0",
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = str(Path(temp.name) / "shard.sqlite3")
+        self.start()
+        self.addCleanup(self.stop)
+
+    def start(self):
+        self.s = Store(self.path)
+        self.app = CFP(self.s)
+        self.worker = Delivery([self.app])
+        self.provider = self.worker.providers[self.s].db
+
+    def stop(self):
+        self.worker.close()
+        self.s.db.close()
+
+    def scalar(self, sql):
+        return self.provider.execute(sql).fetchone()[0]
+
+    def by_kind(self, kind):
+        return self.s.get("SELECT * FROM outbox WHERE kind=?", (kind,))
+
+    def publish_announcements(self):
+        count = self.s.get("SELECT COUNT(*) FROM outbox WHERE kind<>?", (CONFIRMED,))[0]
+        self.worker.run_once(limit=count)
+        self.assertIsNone(self.by_kind(CONFIRMED)["published_at"])
+
+    def test_program_outage_and_restart_preserve_order_and_complete_saga(self):
+        pid, _ = confirmed_proposal(self.app)
+        self.app.decline(SPEAKER, pid)
+        with patch.dict(os.environ, DEMO_PROGRAM_FAIL="1"):
+            self.worker.run_once()
+            self.assertTrue(self.by_kind(CONFIRMED)["next_attempt_at"])
+            self.assertIsNone(self.by_kind(DECLINED)["published_at"])
+            self.assertEqual(
+                self.scalar("SELECT status FROM crm_participations"), "confirmed"
+            )
+            self.assertIsNotNone(self.s.get("SELECT 1 FROM accepted_slots"))
+            self.assertIsNone(self.s.get("SELECT 1 FROM program_slot_releases"))
+        self.stop()
+        self.start()
+        with patch("delivery.now", return_value=future()):
+            self.worker.run_once()
+            self.assertFalse(self.worker.run_once())
+        self.assertEqual(self.app.saga(pid)["state"], "compensated")
+        self.assertEqual(self.scalar("SELECT status FROM program_talks"), "released")
+        self.assertEqual(self.scalar("SELECT slot_released FROM crm_participations"), 1)
+        self.assertEqual(self.scalar("SELECT count(*) FROM processed_events"), 5)
+        self.assertIsNone(self.s.get("SELECT 1 FROM accepted_slots"))
+        self.assertEqual(self.s.get("SELECT count(*) FROM program_slot_releases")[0], 1)
+        self.assertIsNone(self.s.get("SELECT 1 FROM outbox WHERE delivered_at IS NULL"))
+        rows = self.s.all(
+            "SELECT event_id FROM organizer_notifications WHERE proposal_id=?", (pid,)
+        )
+        self.assertEqual([x["event_id"] for x in rows], [self.by_kind(RELEASED)["id"]])
+        self.assertNotIn(
+            "organizer_notifications", self.app.detail(pid, SPEAKER, "speaker")
+        )
+
+    def test_crash_after_provider_commit_before_saga_ack_is_idempotent(self):
+        pid, _ = confirmed_proposal(self.app)
+        with patch.object(
+            self.app, "integration_completed", side_effect=sqlite3.OperationalError
+        ):
+            self.worker.run_once()
+        self.assertIsNone(self.by_kind(CONFIRMED)["delivered_at"])
+        self.assertEqual(self.scalar("SELECT count(*) FROM processed_events"), 2)
+        self.stop()
+        self.start()
+        with patch("delivery.now", return_value=future()):
+            self.worker.run_once()
+        self.assertTrue(self.by_kind(CONFIRMED)["delivered_at"])
+        self.assertEqual(self.scalar("SELECT count(*) FROM processed_events"), 2)
+        saga = self.app.saga(pid)
+        self.assertEqual(saga["state"], "completed")
+        self.assertEqual(
+            sum(x["step"] == "confirmation_delivered" for x in saga["steps"]), 1
+        )
+
+    def test_automatic_email_retry_and_provider_deduplication(self):
+        pid, did = confirmed_proposal(self.app)
+        with patch.dict(os.environ, DEMO_EMAIL_FAIL="1", DEMO_CRM_FAIL="1"):
+            self.worker.run_once()
+            self.worker.run_once()
+        info = self.app.detail(pid, COORD, "coordinator")["notifications"][0]
+        self.assertEqual((info["status"], info["attempts"]), ("failed", 1))
+        self.assertTrue(info["next_attempt_at"])
+        self.assertTrue(info["last_error"])
+        self.assertEqual(self.app.saga(pid)["state"], "notifying")
+        self.assertEqual(self.scalar("SELECT count(*) FROM sent_messages"), 0)
+        self.stop()
+        self.start()
+        with patch("delivery.now", return_value=future()):
+            self.worker.run_once()
+        info = self.app.detail(pid, COORD, "coordinator")["notifications"][0]
+        self.assertEqual((info["status"], info["attempts"]), ("sent", 2))
+        self.assertIsNone(info["last_error"])
+        self.assertIsNone(info["next_attempt_at"])
+        self.assertEqual(self.app.saga(pid)["state"], "completed")
+        # Simulate loss of the CFP acknowledgement after the provider committed.
+        with self.s.atomic():
+            self.s.db.execute("UPDATE notifications SET status='failed',sent_at=NULL")
+        self.app.retry_email(COORD, did)
+        self.worker.run_once()
+        self.assertEqual(
+            self.s.get("SELECT sent_at FROM notifications")[0], info["sent_at"]
+        )
+        self.assertEqual(self.scalar("SELECT count(*) FROM sent_messages"), 1)
+        self.assertEqual(self.scalar("SELECT recipient_id FROM sent_messages"), SPEAKER)
+        self.assertEqual(self.scalar("SELECT body FROM sent_messages"), "Speaker only")
+
+    def test_bad_messages_are_quarantined_once_without_leaking_content(self):
+        with self.s.atomic():
+            self.s.emit(
+                "round.opened",
+                {"round_id": "r", "edition_id": "e", "deadline": "invalid"},
+            )
+            self.s.emit(
+                "talk.submitted",
+                {
+                    "proposal_id": "p",
+                    "edition_id": "e",
+                    "speaker_id": "s",
+                    "version": 1,
+                    "committee_notes": "PRIVATE",
+                },
+            )
+            self.s.emit(
+                "round.closed", {"round_id": "x", "edition_id": "e", "deadline": now()}
+            )
+        for name in ("crm", "program", "organizer"):
+            self.worker.receive(name, b"p", b"PRIVATE invalid json", 0, 7)
+        self.worker.run_once()
+        self.worker.run_once()
+        self.assertTrue(self.by_kind("round.closed")["delivered_at"])
+        self.assertEqual(
+            self.s.get(
+                "SELECT count(*) FROM outbox WHERE dead_lettered_at IS NOT NULL"
+            )[0],
+            2,
+        )
+        rows = self.s.all("SELECT * FROM dead_letters")
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            self.assertNotIn("PRIVATE", row["message"])
+            self.assertTrue(row["published_at"])
+            DEAD_LETTER.validate(json.loads(row["message"]))
+
+    def test_legacy_confirmation_enriched_without_fabricated_values(self):
+        pid, _ = confirmed_proposal(self.app)
+        with self.s.atomic():
+            self.s.db.execute(
+                "UPDATE versions SET language='',format='',duration_minutes=NULL"
+            )
+            self.s.db.execute(
+                "UPDATE outbox SET payload=? WHERE kind=?",
+                (json.dumps({"proposal_id": pid, "edition_id": "edition"}), CONFIRMED),
+            )
+        event = _envelope(self.s, self.by_kind(CONFIRMED))
+        EVENT.validate(event)
+        self.assertTrue(event["payload"]["legacy"])
+        self.worker.run_once()
+        self.assertIsNone(self.scalar("SELECT duration_minutes FROM program_talks"))
+        self.assertTrue(self.by_kind(CONFIRMED)["delivered_at"])
+
+    def test_kafka_ack_and_consumer_receipts_are_distinct_and_shard_scoped(self):
+        other = Store(":memory:")
+        self.addCleanup(other.db.close)
+        worker = Delivery([CFP(other), self.app])
+        self.addCleanup(worker.close)
+        pid, _ = confirmed_proposal(self.app)
+        # Process the announcements locally so the fake broker receives one event.
+        self.publish_announcements()
+        broker = worker.bus = Mock()
+        worker.run_once()
+        key, body, ack = broker.send.call_args.args
+        self.assertEqual(key, pid.encode())
+        self.assertEqual(json.loads(body)["kind"], CONFIRMED)
+        self.assertFalse(self.by_kind(CONFIRMED)["published_at"])
+        self.assertFalse(self.s.db.in_transaction)
+        self.assertNotIn(b"only", body)
+        ack(False)
+        self.assertFalse(self.by_kind(CONFIRMED)["published_at"])
+        self.assertIsNotNone(self.by_kind(CONFIRMED)["next_attempt_at"])
+        with patch("delivery.now", return_value=future()):
+            worker.run_once()
+        key, body, ack = broker.send.call_args.args
+        ack(True)
+        self.assertTrue(self.by_kind(CONFIRMED)["published_at"])
+        self.assertFalse(self.by_kind(CONFIRMED)["delivered_at"])
+        altered = json.loads(body)
+        altered["payload"]["title"] = "Forgery"
+        worker.receive("program", key, json.dumps(altered).encode(), 0, 1)
+        self.assertIsNotNone(self.s.get("SELECT * FROM dead_letters"))
+        worker.receive("crm", key, body, 0, 2)
+        worker.run_once()
+        self.assertFalse(self.by_kind(CONFIRMED)["delivered_at"])
+        for i in range(3, 5):
+            worker.receive("program", key, body, 0, i)
+        worker.run_once()
+        worker.receive("program", key, body, 0, 5)
+        worker.run_once()
+        self.assertTrue(self.by_kind(CONFIRMED)["delivered_at"])
+        self.assertEqual(self.scalar("SELECT count(*) FROM processed_events"), 2)
+        self.assertEqual(self.scalar("SELECT title FROM program_talks"), "События")
+        self.assertIsNone(other.get("SELECT * FROM delivery_inbox"))
+
+    def test_failed_inbox_persistence_never_skips_an_offset(self):
+        bus = KafkaBus.__new__(KafkaBus)
+        consumer, message = Mock(), Mock()
+        message.error.return_value = None
+        consumer.poll.side_effect = [message, None]
+        bus.producer, bus.consumers, bus.pending = Mock(), {"crm": consumer}, {}
+        receive = Mock(side_effect=[sqlite3.OperationalError, None])
+        bus.poll(receive, 10)
+        consumer.commit.assert_not_called()
+        bus.poll(receive, 10)
+        consumer.commit.assert_called_once_with(message=message, asynchronous=True)
+        self.assertEqual(receive.call_count, 2)
+
+    def test_missing_consumer_triggers_republication_with_stable_identity(self):
+        pid, _ = confirmed_proposal(self.app)
+        self.publish_announcements()
+        broker = self.worker.bus = Mock()
+        self.worker.run_once()
+        key, body, ack = broker.send.call_args.args
+        ack(True)
+        self.worker.receive("program", key, body, 0, 0)
+        self.worker.run_once()
+        self.assertTrue(self.by_kind(CONFIRMED)["next_attempt_at"])
+        self.assertEqual(self.scalar("SELECT count(*) FROM processed_events"), 1)
+        with patch("delivery.now", return_value=future()):
+            self.worker.run_once()
+            self.worker.run_once()
+            self.assertEqual(broker.send.call_count, 2)
+            replay_key, replay_body, ack = broker.send.call_args.args
+            self.assertEqual((replay_key, replay_body), (key, body))
+            ack(True)
+            for name in ("program", "crm"):
+                self.worker.receive(name, key, body, 0, 1)
+            self.worker.run_once()
+        self.assertEqual(self.scalar("SELECT count(*) FROM processed_events"), 2)
+        self.assertEqual(self.app.saga(pid)["state"], "completed")
+
+    def test_dead_letter_ack_is_retried_after_a_broker_failure(self):
+        with self.s.atomic():
+            self.s.emit("not.a.known.event", {"secret": "PRIVATE"})
+        broker = self.worker.bus = Mock()
+        self.worker.run_once()
+        key, body, ack = broker.send.call_args.args
+        self.assertTrue(broker.send.call_args.kwargs["dead_letter"])
+        self.assertNotIn(b"PRIVATE", body)
+        ack(False)
+        self.assertIsNone(self.s.get("SELECT published_at FROM dead_letters")[0])
+        self.worker.run_once()
+        self.assertEqual(broker.send.call_count, 1)
+        with patch("delivery.now", return_value=future()):
+            self.worker.run_once()
+        self.assertEqual(broker.send.call_count, 2)
+        replay_key, replay_body, ack = broker.send.call_args.args
+        self.assertEqual((replay_key, replay_body), (key, body))
+        ack(True)
+        self.assertIsNotNone(self.s.get("SELECT published_at FROM dead_letters")[0])
+        self.assertIsNone(self.s.get("SELECT delivered_at FROM outbox")[0])
