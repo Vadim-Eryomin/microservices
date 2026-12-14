@@ -1,30 +1,12 @@
-import os
 import secrets
 import unittest
 
-os.environ["AUTH_DATABASE_PATH"] = ":memory:"
-os.environ["JWT_SECRET"] = secrets.token_urlsafe(48)
-os.environ["BOOTSTRAP_ADMIN_TOKEN"] = secrets.token_urlsafe(48)
-
 import jwt
-from fastapi.testclient import TestClient
-
-from main import app, store
+from identity_case import IdentityCase
 
 
-class IdentityTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.client = TestClient(app)
-
-    def setUp(self):
-        with store.db:
-            store.db.execute("DELETE FROM access_requests")
-            store.db.execute("DELETE FROM memberships")
-            store.db.execute("DELETE FROM groups")
-            store.db.execute("DELETE FROM users")
-
-    def test_register_login_and_group_permissions_are_edition_scoped(self):
+class IdentityTests(IdentityCase):
+    def test_register_login_and_group_permissions_are_edition_scoped(self) -> None:
         missing_bootstrap = self.client.post(
             "/register",
             json={
@@ -40,7 +22,7 @@ class IdentityTests(unittest.TestCase):
                 "email": "admin@example.org",
                 "display_name": "Admin",
                 "password": "administrator-password",
-                "bootstrap_token": os.environ["BOOTSTRAP_ADMIN_TOKEN"],
+                "bootstrap_token": self.settings.bootstrap_token,
             },
         )
         self.assertEqual(201, admin.status_code)
@@ -104,14 +86,14 @@ class IdentityTests(unittest.TestCase):
             all(p["edition_id"] == "conf-02-12-2026" for p in profile["permissions"])
         )
 
-    def test_duplicate_registration_bad_password_and_missing_token(self):
+    def test_duplicate_registration_bad_password_and_missing_token(self) -> None:
         response = self.client.post(
             "/register",
             json={
                 "email": "user@example.org",
                 "display_name": "User",
                 "password": "long-enough-password",
-                "bootstrap_token": os.environ["BOOTSTRAP_ADMIN_TOKEN"],
+                "bootstrap_token": self.settings.bootstrap_token,
             },
         )
         self.assertEqual(201, response.status_code)
@@ -130,19 +112,7 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(401, bad_login.status_code)
         self.assertEqual(401, self.client.get("/me").status_code)
 
-    def account(self, name="owner", first=False):
-        body = {
-            "display_name": name,
-            "email": name + "@example.org",
-            "password": secrets.token_urlsafe(30),
-        }
-        if first:
-            body["bootstrap_token"] = os.environ["BOOTSTRAP_ADMIN_TOKEN"]
-        response = self.client.post("/register", json=body)
-        self.assertEqual(response.status_code, 201)
-        return {"Authorization": "Bearer " + response.json()["access_token"]}
-
-    def test_setup_logout_and_validation_secrets(self):
+    def test_setup_logout_and_validation_secrets(self) -> None:
         self.assertTrue(self.client.get("/registration").json()["setup_required"])
         invalid = secrets.token_hex(18)
         r = self.client.post(
@@ -163,12 +133,12 @@ class IdentityTests(unittest.TestCase):
         for path in ("/me", "/admin/groups"):
             self.assertEqual(401, self.client.get(path, headers=owner).status_code)
 
-    def test_minimal_token_and_restricted_metrics(self):
+    def test_minimal_token_and_restricted_metrics(self) -> None:
         admin = self.account(first=True)
         member = self.account("member")
         claims = jwt.decode(
             admin["Authorization"].split()[1],
-            os.environ["JWT_SECRET"],
+            self.settings.jwt_secret,
             algorithms=["HS256"],
             issuer="conference-identity",
         )
@@ -178,7 +148,7 @@ class IdentityTests(unittest.TestCase):
         self.assertIn('identity_http_requests_total{status="201"}', response.text)
         self.assertNotIn(claims["sub"], response.text)
 
-    def test_requests_grants_revocation_and_protected_group(self):
+    def test_requests_grants_revocation_and_protected_group(self) -> None:
         owner = self.account(first=True)
         member = self.account("member")
         edition = {"edition_id": "conf-a"}

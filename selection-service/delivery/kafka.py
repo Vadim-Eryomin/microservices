@@ -3,22 +3,23 @@
 from __future__ import annotations
 
 import logging
-import sqlite3
+from collections.abc import Callable
 
-from confluent_kafka import Consumer, KafkaException, Producer
+import psycopg
+from confluent_kafka import Consumer, KafkaError, KafkaException, Message, Producer
 
-from delivery_adapters import ROUTES
+from .contracts import ROUTES
 
 LOG = logging.getLogger(__name__)
 
 
-def _check_commit(error, partitions):
+def _check_commit(error: KafkaError | None, partitions: object) -> None:
     if error:
         LOG.warning("Kafka offset commit failed (%s), replay is safe", error.name())
 
 
 class KafkaBus:
-    def __init__(self, servers: str, prefix: str = "cfp"):
+    def __init__(self, servers: str, prefix: str = "cfp") -> None:
         self.topic = f"{prefix}.events.v1"
         self.common = {
             "bootstrap.servers": servers,
@@ -36,7 +37,7 @@ class KafkaBus:
             }
         )
         self.consumers = {}
-        self.pending = {}
+        self.pending: dict[str, Message] = {}
         for name in sorted({name for names in ROUTES.values() for name in names}):
             consumer = Consumer(
                 {
@@ -53,7 +54,12 @@ class KafkaBus:
             self.consumers[name] = consumer
 
     def send(
-        self, key: bytes, body: bytes, completed, *, dead_letter: bool = False
+        self,
+        key: bytes,
+        body: bytes,
+        completed: Callable[[bool], None],
+        *,
+        dead_letter: bool = False,
     ) -> None:
         topic = self.topic + ".dlq" if dead_letter else self.topic
         try:
@@ -66,16 +72,21 @@ class KafkaBus:
         except (KafkaException, BufferError):
             completed(False)
 
-    def poll(self, receive, limit: int) -> None:
+    def poll(
+        self, receive: Callable[[str, bytes | None, bytes, int, int], None], limit: int
+    ) -> None:
         self.producer.poll(0)
         for name, consumer in self.consumers.items():
             for _ in range(limit):
                 message = self.pending.get(name) or consumer.poll(0)
                 if message is None:
                     break
-                if message.error():
-                    LOG.warning("Kafka group %s: %s", name, message.error().name())
+                if issue := message.error():
+                    LOG.warning("Kafka group %s: %s", name, issue.name())
                     break
+                partition, offset = message.partition(), message.offset()
+                if partition is None or offset is None:
+                    raise RuntimeError("Kafka message lacks a partition or offset")
                 # A DB failure must leave this group at the same record. Never commit
                 # a later offset over a message that has not reached the durable inbox.
                 self.pending[name] = message
@@ -84,10 +95,10 @@ class KafkaBus:
                         name,
                         message.key(),
                         message.value() or b"",
-                        message.partition(),
-                        message.offset(),
+                        partition,
+                        offset,
                     )
-                except sqlite3.Error as error:
+                except psycopg.Error as error:
                     LOG.error(
                         "Kafka inbox %s unavailable (%s)", name, type(error).__name__
                     )

@@ -7,6 +7,8 @@ export const labels: Record<string, string> = {
   in_review: 'На рецензии',
   withdrawn: 'Отозвана',
   accepted: 'Принята',
+  acceptance_replaced: 'Выбран другой доклад',
+  releasing_slot: 'Освобождаем место',
   rejected: 'Отклонена',
   revision_requested: 'Нужна доработка',
   revision_pending: 'Правки на согласовании',

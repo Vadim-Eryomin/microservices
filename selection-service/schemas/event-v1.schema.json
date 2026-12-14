@@ -31,13 +31,58 @@
       "properties": {
         "kind": {
           "enum": [
-            "talk.submitted", "talk.updated", "talk.revision_proposed", "talk.revision_approved",
-            "talk.revision_rejected", "talk.withdrawn", "talk.reviewer_assigned", "talk.reviewer_removed",
-            "talk.conflict_recorded", "talk.reviewed", "speaker.confirmation_expired",
+            "talk.draft_saved", "talk.submitted", "talk.updated", "talk.revision_proposed", "talk.revision_approved",
+            "talk.revision_rejected", "talk.withdrawn", "talk.acceptance_replaced", "speaker.confirmation_expired",
             "speaker.declined", "speaker.declined_after_confirmation", "program.slot_released"
           ]
         },
         "payload": {"$ref": "#/$defs/proposal", "unevaluatedProperties": false}
+      }
+    },
+    {
+      "properties": {
+        "kind": {"const": "talk.message_posted"},
+        "payload": {
+          "$ref": "#/$defs/proposal",
+          "required": ["message_id", "visibility"],
+          "properties": {
+            "message_id": {"type": "string", "format": "uuid"},
+            "visibility": {"enum": ["internal", "speaker"]}
+          },
+          "unevaluatedProperties": false
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {"const": "talk.reviewer_assigned"},
+        "payload": {
+          "$ref": "#/$defs/proposal",
+          "oneOf": [
+            {
+              "required": ["reviewer_id", "assigned_at"],
+              "properties": {
+                "reviewer_id": {"$ref": "#/$defs/text"},
+                "assigned_at": {"type": "string", "format": "date-time"}
+              }
+            },
+            {"$ref": "#/$defs/old_review"}
+          ],
+          "unevaluatedProperties": false
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {"enum": ["talk.reviewer_removed", "talk.conflict_recorded", "talk.reviewed"]},
+        "payload": {
+          "$ref": "#/$defs/proposal",
+          "oneOf": [
+            {"required": ["reviewer_id"], "properties": {"reviewer_id": {"$ref": "#/$defs/text"}}},
+            {"$ref": "#/$defs/old_review"}
+          ],
+          "unevaluatedProperties": false
+        }
       }
     },
     {
@@ -92,6 +137,10 @@
         "edition_id": {"$ref": "#/$defs/text"},
         "speaker_id": {"$ref": "#/$defs/text"}
       }
+    },
+    "old_review": {
+      "required": ["legacy"],
+      "properties": {"legacy": {"const": true}}
     },
     "decision": {
       "$ref": "#/$defs/proposal",

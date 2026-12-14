@@ -1,19 +1,18 @@
 import json
-import sqlite3
-import tempfile
 import unittest
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from threading import Barrier
+from typing import Any
 from unittest.mock import patch
 
 from cfp import CFP, DomainError, Principal, Store
-from domain_schema import BASELINE
+from tests.pg import test_dsn
 
 
-def principal(uid, *permissions, edition="edition-1"):
+def principal(uid: str, *permissions: str, edition: str = "edition-1") -> Principal:
     return Principal(
         uid, [{"name": permission, "edition_id": edition} for permission in permissions]
     )
@@ -41,8 +40,8 @@ SCORES = {"relevance": 4, "quality": 5}
 
 
 class CFPTests(unittest.TestCase):
-    def setUp(self):
-        self.db = Store(":memory:")
+    def setUp(self) -> None:
+        self.db = Store(test_dsn())
         self.addCleanup(self.db.db.close)
         self.app = CFP(self.db)
         self.coord = principal("coord", *COORDINATOR)
@@ -53,7 +52,13 @@ class CFPTests(unittest.TestCase):
         self.reviewer3 = principal("reviewer3", *REVIEWER)
         self.deadline = datetime.now(UTC) + timedelta(days=1)
         self.round = self.app.open_round(
-            self.coord, "edition-1", self.deadline.isoformat(), list(SCORES), 2, 3, "Конференция"
+            self.coord,
+            "edition-1",
+            self.deadline.isoformat(),
+            list(SCORES),
+            2,
+            3,
+            "Конференция",
         )
         self.rid = self.round["id"]
         self.content = {
@@ -70,44 +75,50 @@ class CFPTests(unittest.TestCase):
         }
         self.pid = self.submitted()
 
-    def submitted(self):
+    def submitted(self) -> str:
         pid = self.app.create(self.speaker, self.rid, self.content)["id"]
         self.app.submit(self.speaker, pid)
         return pid
 
-    def fails(self, code, fn, *args, **kwargs):
+    def fails(
+        self, code: int, fn: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> str:
         with self.assertRaises(DomainError) as error:
             fn(*args, **kwargs)
         self.assertEqual(error.exception.status, code, error.exception.message)
         return error.exception.message
 
-    def reviewed(self, pid=None):
+    def reviewed(self, pid: str | None = None) -> None:
         pid = pid or self.pid
         for reviewer in (self.reviewer, self.reviewer2):
             self.app.assign(self.coord, pid, reviewer)
             self.app.review(reviewer, pid, SCORES, "Reason " + reviewer)
 
-    def publish(self, outcome="accepted", pid=None):
+    def publish(
+        self, outcome: str = "accepted", pid: str | None = None
+    ) -> dict[str, Any]:
         pid = pid or self.pid
         self.reviewed(pid)
         self.app.close_round(self.coord, self.rid)
         decision = self.app.decide(self.coord, pid, outcome, "Feedback")
         return self.app.publish(self.coord, pid, decision["id"])
 
-    def event(self, kind):
-        row = self.db.get("SELECT payload FROM outbox WHERE kind=? ORDER BY rowid DESC", (kind,))
+    def event(self, kind: str) -> Any:
+        row = self.db.get(
+            "SELECT payload FROM outbox WHERE kind=%s ORDER BY seq DESC", (kind,)
+        )
         return json.loads(row["payload"]) if row else None
 
-    def events(self, kind):
-        return self.db.get("SELECT COUNT(*) n FROM outbox WHERE kind=?", (kind,))["n"]
+    def events(self, kind: str) -> int:
+        return self.db.one("SELECT COUNT(*) n FROM outbox WHERE kind=%s", (kind,))["n"]
 
-    def speaker_view(self):
+    def speaker_view(self) -> dict[str, Any]:
         return self.app.detail(self.pid, self.speaker, "speaker")
 
-    def committee_view(self):
+    def committee_view(self) -> dict[str, Any]:
         return self.app.detail(self.pid, self.coord, "coordinator")
 
-    def test_partial_draft_is_private_and_requires_all_fields_on_submit(self):
+    def test_partial_draft_is_private_and_requires_all_fields_on_submit(self) -> None:
         draft = self.app.create(self.speaker, self.rid, {"duration_minutes": None})
         pid = draft["id"]
         self.assertEqual("draft", draft["status"])
@@ -134,7 +145,7 @@ class CFPTests(unittest.TestCase):
         self.assertEqual("submitted", self.app.submit(self.speaker, pid)["status"])
         self.fails(409, self.app.submit, self.speaker, pid)
 
-    def test_invalid_content_never_overwrites_a_complete_submission(self):
+    def test_invalid_content_never_overwrites_a_complete_submission(self) -> None:
         for field in (
             "title",
             "abstract",
@@ -146,10 +157,18 @@ class CFPTests(unittest.TestCase):
         ):
             self.fails(400, self.app.edit, self.speaker, self.pid, {field: "  "})
         for duration in (None, 0, -1, 1.5, True):
-            self.fails(400, self.app.edit, self.speaker, self.pid, {"duration_minutes": duration})
+            self.fails(
+                400,
+                self.app.edit,
+                self.speaker,
+                self.pid,
+                {"duration_minutes": duration},
+            )
         self.assertEqual(1, len(self.speaker_view()["versions"]))
 
-    def test_edits_before_deadline_keep_submitted_or_in_review_and_reset_counts(self):
+    def test_edits_before_deadline_keep_submitted_or_in_review_and_reset_counts(
+        self,
+    ) -> None:
         edited = self.app.edit(self.speaker, self.pid, {"title": "Better"})
         self.assertEqual("submitted", edited["status"])
         self.reviewed()
@@ -166,7 +185,9 @@ class CFPTests(unittest.TestCase):
         self.reviewed()
         self.assertEqual(2, self.committee_view()["completed_reviews"])
 
-    def test_late_revision_rejections_keep_last_agreed_base_and_discussion(self):
+    def test_late_revision_rejections_keep_last_agreed_base_and_discussion(
+        self,
+    ) -> None:
         self.reviewed()
         self.app.close_round(self.coord, self.rid)
         for v in (2, 3):
@@ -196,7 +217,103 @@ class CFPTests(unittest.TestCase):
         self.fails(403, self.app.detail, self.pid, self.reviewer, "reviewer")
         self.fails(409, self.app.decide, self.coord, self.pid, "accepted")
 
-    def test_requested_revision_cannot_bypass_approval_or_new_reviews(self):
+    def test_noop_preserves_reviews_and_never_opens_revision_approval(self) -> None:
+        self.reviewed()
+        original = self.app.saga(self.pid)
+        modified = self.speaker_view()["updated_at"]
+        for patch_data in (self.content, {"title": self.content["title"]}, {}):
+            unchanged = self.app.edit(self.speaker, self.pid, patch_data)
+            self.assertTrue(unchanged["unchanged"])
+            self.assertEqual(modified, unchanged["updated_at"])
+            self.assertEqual(1, unchanged["version"])
+            self.assertEqual(2, self.committee_view()["completed_reviews"])
+        self.app.close_round(self.coord, self.rid)
+        for patch_data in ({}, self.content):
+            view = self.app.edit(self.speaker, self.pid, patch_data)
+            self.assertEqual("in_review", view["status"])
+            self.assertEqual(original, self.app.saga(self.pid))
+            self.assertEqual(1, len(view["versions"]))
+        self.assertEqual(0, self.events("talk.revision_proposed"))
+        self.assertEqual(0, self.events("talk.updated"))
+        # A change in private notes alone is substantive.
+        self.app.edit(self.speaker, self.pid, {"committee_notes": "Changed note"})
+        self.assertEqual("revision_pending", self.committee_view()["status"])
+        self.assertEqual(1, self.events("talk.revision_proposed"))
+
+    def test_recusal_during_revision_survives_rejection_and_preserves_pending_state(
+        self,
+    ) -> None:
+        self.reviewed()
+        self.app.close_round(self.coord, self.rid)
+        self.app.edit(self.speaker, self.pid, {"title": "Changed"})
+        self.app.conflict(self.reviewer, self.pid, "Relationship")
+        self.fails(403, self.app.detail, self.pid, self.reviewer, "reviewer")
+        self.fails(409, self.app.review, self.reviewer2, self.pid, SCORES, "Changed")
+        self.app.conflict(self.reviewer2, self.pid, "Relationship")
+        pending = self.committee_view()
+        self.assertEqual("revision_pending", pending["status"])
+        self.assertEqual("awaiting_revision_approval", pending["saga"]["state"])
+        self.assertEqual(2, pending["version"])
+        self.assertTrue(all(a["status"] == "removed" for a in pending["assignments"]))
+        self.app.approve_revision(self.coord, self.pid, False)
+        restored = self.committee_view()
+        self.assertEqual(
+            (1, "submitted", 0),
+            (restored["version"], restored["status"], restored["completed_reviews"]),
+        )
+        self.assertEqual(2, len(restored["conflicts"]))
+        self.assertTrue(all(not r["counted"] for r in restored["reviews"]))
+        self.fails(409, self.app.decide, self.coord, self.pid, "accepted")
+        self.fails(409, self.app.assign, self.coord, self.pid, self.reviewer)
+        self.app.assign(self.coord, self.pid, self.reviewer3)
+        self.app.review(self.reviewer3, self.pid, SCORES, "Replacement")
+        self.assertEqual(1, self.committee_view()["completed_reviews"])
+
+    def test_draft_discussion_and_reviewer_events_minimize_payloads(self) -> None:
+        self.assertEqual(1, self.events("talk.draft_saved"))
+        draft = self.app.create(self.speaker, self.rid, {"title": "Private idea"})
+        self.app.edit(self.speaker, draft["id"], {"title": "Changed idea"})
+        self.app.edit(self.speaker, draft["id"], {})
+        self.assertEqual(3, self.events("talk.draft_saved"))
+        fields = {"proposal_id", "speaker_id", "edition_id", "version"}
+        self.assertEqual(fields, set(self.event("talk.draft_saved")))
+        self.assertEqual(2, self.event("talk.draft_saved")["version"])
+        self.fails(403, self.app.detail, draft["id"], self.coord, "coordinator")
+        self.app.edit(self.speaker, self.pid, {"title": "Updated"})
+        self.reviewed()
+        assigned = self.event("talk.reviewer_assigned")
+        self.assertEqual(fields | {"reviewer_id", "assigned_at"}, set(assigned))
+        self.assertEqual("reviewer2", assigned["reviewer_id"])
+        self.assertEqual(
+            self.db.one(
+                "SELECT assigned_at FROM assignments WHERE reviewer_id='reviewer2'"
+            )[0],
+            assigned["assigned_at"],
+        )
+        self.assertEqual("reviewer2", self.event("talk.reviewed")["reviewer_id"])
+        current_state = self.app.saga(self.pid)["state"]
+        m = self.app.message(self.coord, self.pid, "Sensitive message", "internal", 1)
+        event = self.event("talk.message_posted")
+        self.assertEqual(fields | {"visibility", "message_id"}, set(event))
+        self.assertEqual(
+            (1, "internal", m["id"]),
+            (event["version"], event["visibility"], event["message_id"]),
+        )
+        self.assertEqual(current_state, self.app.saga(self.pid)["state"])
+        self.app.unassign(self.coord, self.pid, self.reviewer)
+        self.app.conflict(self.reviewer2, self.pid, "Sensitive reason")
+        self.assertEqual("reviewer", self.event("talk.reviewer_removed")["reviewer_id"])
+        self.assertEqual(
+            "reviewer2", self.event("talk.conflict_recorded")["reviewer_id"]
+        )
+        for kind in (
+            "talk.reviewer_removed",
+            "talk.conflict_recorded",
+            "talk.reviewed",
+        ):
+            self.assertEqual(fields | {"reviewer_id"}, set(self.event(kind)))
+
+    def test_requested_revision_cannot_bypass_approval_or_new_reviews(self) -> None:
         self.publish("revision_requested")
         self.fails(409, self.app.submit, self.speaker, self.pid)
         self.app.edit(self.speaker, self.pid, {"title": "First suggestion"})
@@ -208,10 +325,11 @@ class CFPTests(unittest.TestCase):
         self.reviewed()
         self.app.decide(self.coord, self.pid, "accepted")
         self.assertEqual(
-            ["revision_requested"], [d["outcome"] for d in self.speaker_view()["decisions"]]
+            ["revision_requested"],
+            [d["outcome"] for d in self.speaker_view()["decisions"]],
         )
 
-    def test_historical_and_rejected_coauthors_remain_recused(self):
+    def test_historical_and_rejected_coauthors_remain_recused(self) -> None:
         self.app.assign(self.coord, self.pid, self.reviewer)
         self.app.edit(self.speaker, self.pid, {"authors": ["speaker", "reviewer"]})
         self.assertEqual("submitted", self.speaker_view()["status"])
@@ -227,10 +345,12 @@ class CFPTests(unittest.TestCase):
             self.fails(403, self.app.assign, recused, self.pid, "reviewer3")
             self.fails(403, self.app.decide, recused, self.pid, "accepted")
 
-    def test_scoped_permissions_and_ownership(self):
+    def test_scoped_permissions_and_ownership(self) -> None:
         self.fails(403, self.app.detail, self.pid, self.other, "speaker")
         self.fails(403, self.app.detail, self.pid, self.reviewer, "reviewer")
-        self.fails(403, self.app.withdraw, principal("speaker", "proposal.submit"), self.pid)
+        self.fails(
+            403, self.app.withdraw, principal("speaker", "proposal.submit"), self.pid
+        )
         self.fails(
             403,
             self.app.detail,
@@ -240,13 +360,16 @@ class CFPTests(unittest.TestCase):
         )
         mixed = Principal(
             "reviewer",
-            self.reviewer.permissions + [{"name": "round.manage", "edition_id": "another-edition"}],
+            self.reviewer.permissions
+            + [{"name": "round.manage", "edition_id": "another-edition"}],
         )
         self.app.assign(self.coord, self.pid, mixed)
-        self.assertEqual("reviewed", self.app.review(mixed, self.pid, SCORES, "Reason")["status"])
+        self.assertEqual(
+            "reviewed", self.app.review(mixed, self.pid, SCORES, "Reason")["status"]
+        )
         self.fails(403, self.app.close_round, mixed, self.rid)
 
-    def test_conflict_after_review_excludes_score_and_allows_replacement(self):
+    def test_conflict_after_review_excludes_score_and_allows_replacement(self) -> None:
         self.reviewed()
         self.app.close_round(self.coord, self.rid)
         self.fails(400, self.app.conflict, self.reviewer, self.pid, "  ")
@@ -254,7 +377,11 @@ class CFPTests(unittest.TestCase):
         self.fails(403, self.app.review, self.reviewer, self.pid, SCORES, "Reason")
         self.fails(403, self.app.detail, self.pid, self.reviewer, "reviewer")
         self.fails(
-            403, self.app.detail, self.pid, principal("reviewer", *COORDINATOR), "coordinator"
+            403,
+            self.app.detail,
+            self.pid,
+            principal("reviewer", *COORDINATOR),
+            "coordinator",
         )
         self.fails(409, self.app.assign, self.coord, self.pid, self.reviewer)
         self.fails(409, self.app.decide, self.coord, self.pid, "accepted")
@@ -265,7 +392,7 @@ class CFPTests(unittest.TestCase):
         self.app.review(self.reviewer3, self.pid, SCORES, "Replacement")
         self.app.decide(self.coord, self.pid, "accepted")
 
-    def test_removal_of_last_assignment_resets_status_and_count(self):
+    def test_removal_of_last_assignment_resets_status_and_count(self) -> None:
         self.reviewed()
         self.app.unassign(self.coord, self.pid, self.reviewer)
         self.assertEqual(1, self.committee_view()["completed_reviews"])
@@ -277,12 +404,19 @@ class CFPTests(unittest.TestCase):
         self.assertEqual("submitted", self.speaker_view()["status"])
         self.fails(403, self.app.detail, self.pid, self.reviewer3, "reviewer")
 
-    def test_scores_are_complete_integer_values_and_freeze_at_decision(self):
+    def test_scores_are_complete_integer_values_and_freeze_at_decision(self) -> None:
         self.app.assign(self.coord, self.pid, self.reviewer)
-        self.fails(400, self.app.review, self.reviewer, self.pid, {"relevance": 4}, "Reason")
+        self.fails(
+            400, self.app.review, self.reviewer, self.pid, {"relevance": 4}, "Reason"
+        )
         for bad in (True, 1.5, 0, 6, "3", float("nan")):
             self.fails(
-                400, self.app.review, self.reviewer, self.pid, {**SCORES, "quality": bad}, "Reason"
+                400,
+                self.app.review,
+                self.reviewer,
+                self.pid,
+                {**SCORES, "quality": bad},
+                "Reason",
             )
         self.fails(400, self.app.review, self.reviewer, self.pid, SCORES, " ")
         self.reviewed()
@@ -294,7 +428,7 @@ class CFPTests(unittest.TestCase):
         self.app.publish(self.coord, self.pid, decision["id"])
         self.fails(409, self.app.review, self.reviewer, self.pid, SCORES, "Changed")
 
-    def test_private_materials_and_messages_follow_role_and_assignment(self):
+    def test_private_materials_and_messages_follow_role_and_assignment(self) -> None:
         self.app.edit(self.speaker, self.pid, {"title": "Edited"})
         self.reviewed()
         self.app.message(self.coord, self.pid, "Internal discussion", "internal")
@@ -309,7 +443,15 @@ class CFPTests(unittest.TestCase):
             "Private",
             "internal",
         )
-        self.fails(404, self.app.message, self.speaker, self.pid, "Bad reference", "speaker", 42)
+        self.fails(
+            404,
+            self.app.message,
+            self.speaker,
+            self.pid,
+            "Bad reference",
+            "speaker",
+            42,
+        )
         view = self.speaker_view()
         self.assertEqual(["Question", "Answer"], [m["body"] for m in view["messages"]])
         for private in (
@@ -326,7 +468,9 @@ class CFPTests(unittest.TestCase):
         self.assertEqual(3, len(reviewer["messages"]))
         self.assertEqual(["reviewer"], [r["reviewer_id"] for r in reviewer["reviews"]])
 
-    def test_pre_submission_snapshots_are_private_but_still_recuse_their_authors(self):
+    def test_pre_submission_snapshots_are_private_but_still_recuse_their_authors(
+        self,
+    ) -> None:
         private = {
             "title": "Private idea",
             "committee_notes": "Discarded private note",
@@ -337,11 +481,13 @@ class CFPTests(unittest.TestCase):
         self.app.submit(self.speaker, pid)
         self.app.assign(self.coord, pid, self.reviewer)
         self.fails(409, self.app.assign, self.coord, pid, "former")
-        self.fails(403, self.app.detail, pid, principal("former", *COORDINATOR), "coordinator")
+        self.fails(
+            403, self.app.detail, pid, principal("former", *COORDINATOR), "coordinator"
+        )
         with self.db.atomic():
             self.db.db.execute(
                 """INSERT INTO messages VALUES
-                ('old',?,1,'speaker','speaker','Private draft message',?)""",
+                ('old',%s,1,'speaker','speaker','Private draft message',%s)""",
                 (pid, self.deadline.isoformat()),
             )
         for actor, role in ((self.coord, "coordinator"), (self.reviewer, "reviewer")):
@@ -357,7 +503,9 @@ class CFPTests(unittest.TestCase):
             ):
                 self.assertNotIn(secret, json.dumps(view))
         owner = self.app.detail(pid, self.speaker, "speaker")
-        self.assertEqual([False, True], [v["discussion_allowed"] for v in owner["versions"]])
+        self.assertEqual(
+            [False, True], [v["discussion_allowed"] for v in owner["versions"]]
+        )
         self.assertEqual([], owner["messages"])
         for actor in (
             self.speaker,
@@ -376,44 +524,9 @@ class CFPTests(unittest.TestCase):
         self.assertEqual(2, view["approved_version"])
         self.assertEqual(["Visible question"], [m["body"] for m in view["messages"]])
 
-    def test_legacy_unproven_versions_stay_private_without_a_submission_event(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = str(Path(directory) / "legacy-history.db")
-            t = self.deadline.isoformat()
-            with closing(sqlite3.connect(path)) as old, old:
-                old.executescript(BASELINE)
-                old.execute(
-                    """INSERT INTO rounds VALUES('r','edition-1',?,'["one"]',1,'closed',?)""",
-                    (t, t),
-                )
-                old.execute(
-                    "INSERT INTO proposals VALUES('p','r','speaker','revision_pending',4,NULL,?,?)",
-                    (t, t),
-                )
-                for v in range(1, 5):
-                    old.execute(
-                        """INSERT INTO versions VALUES('p',?,'title','text','public',?,'["speaker"]',?)""",
-                        (v, f"Note {v}", t),
-                    )
-                old.execute(
-                    "INSERT INTO decisions VALUES('d','p',3,'revision_requested','feedback',?)",
-                    (t,),
-                )
-                old.execute(
-                    """INSERT INTO messages VALUES('m','p',2,'speaker','speaker','draft message',?)""",
-                    (t,),
-                )
-            migrated = Store(path)
-            with closing(migrated.db):
-                app = CFP(migrated)
-                view = app.detail("p", self.coord, "coordinator")
-                self.assertEqual([3, 4], [v["version"] for v in view["versions"]])
-                self.assertEqual([None, 3], [v["base_version"] for v in view["versions"]])
-                self.assertEqual([], view["messages"])
-                self.fails(404, app.message, self.coord, "p", "Question", "speaker", 2)
-                app.message(self.coord, "p", "Question", "speaker", 3)
-
-    def test_active_assignment_requires_both_reviewer_permissions_to_change_review(self):
+    def test_active_assignment_requires_both_reviewer_permissions_to_change_review(
+        self,
+    ) -> None:
         self.reviewed()
         for permission in REVIEWER:
             partial = principal("reviewer", permission)
@@ -421,13 +534,17 @@ class CFPTests(unittest.TestCase):
             self.fails(403, self.app.conflict, partial, self.pid, "Conflict")
         no_view = principal("reviewer", "review.submit", "discussion.internal")
         self.fails(403, self.app.message, no_view, self.pid, "Comment", "internal")
-        with_view = principal("reviewer", "review.assignment.view", "discussion.internal")
+        with_view = principal(
+            "reviewer", "review.assignment.view", "discussion.internal"
+        )
         self.app.message(with_view, self.pid, "Comment", "internal")
         self.assertEqual(2, self.committee_view()["completed_reviews"])
         self.app.unassign(self.coord, self.pid, "reviewer")
         self.assertEqual(1, self.committee_view()["completed_reviews"])
 
-    def test_decision_is_private_until_publication_and_mail_is_independent(self):
+    def test_decision_is_private_until_publication_and_mail_is_independent(
+        self,
+    ) -> None:
         self.reviewed()
         self.app.close_round(self.coord, self.rid)
         decision = self.app.decide(self.coord, self.pid, "accepted", "Invitation")
@@ -453,7 +570,9 @@ class CFPTests(unittest.TestCase):
         self.assertEqual(1, self.events("talk.decision_published"))
         self.assertEqual(1, len(self.committee_view()["notifications"]))
         self.assertEqual("accepted", self.speaker_view()["status"])
-        self.assertEqual("Invitation", self.speaker_view()["decisions"][0]["speaker_feedback"])
+        self.assertEqual(
+            "Invitation", self.speaker_view()["decisions"][0]["speaker_feedback"]
+        )
         self.assertEqual("pending", published["email_status"])
         with self.db.atomic():
             self.db.db.execute(
@@ -468,8 +587,10 @@ class CFPTests(unittest.TestCase):
             self.db.db.execute("UPDATE notifications SET status='sent'")
         self.assertEqual("sent", self.app.retry_email(self.coord, did)["status"])
 
-    def test_rejection_withdrawal_and_decline_are_terminal(self):
-        private = self.app.create(self.speaker, self.rid, {"abstract": "Unsubmitted draft"})["id"]
+    def test_rejection_withdrawal_and_decline_are_terminal(self) -> None:
+        private = self.app.create(
+            self.speaker, self.rid, {"abstract": "Unsubmitted draft"}
+        )["id"]
         self.app.withdraw(self.speaker, private)
         self.fails(403, self.app.detail, private, self.coord, "coordinator")
         withdrawn = self.submitted()
@@ -484,7 +605,41 @@ class CFPTests(unittest.TestCase):
         self.fails(409, self.app.decline, self.speaker, self.pid)
         self.assertEqual("compensated", self.app.saga(self.pid)["state"])
 
-    def test_one_acceptance_per_speaker_reserves_before_publication(self):
+    def test_review_snapshots_survive_publication_and_multiple_review_cycles(
+        self,
+    ) -> None:
+        self.publish("revision_requested")
+        first = self.committee_view()["decisions"][0]["counted_reviews"]
+        self.assertEqual(
+            {"reviewer", "reviewer2"}, {row["reviewer_id"] for row in first}
+        )
+        self.assertEqual(SCORES, first[0]["scores"])
+        self.assertEqual(0, self.committee_view()["completed_reviews"])
+        self.app.edit(self.speaker, self.pid, {"title": "New version"})
+        self.app.approve_revision(self.coord, self.pid, True)
+        self.reviewed()
+        self.app.assign(self.coord, self.pid, self.reviewer3)
+        self.app.review(self.reviewer3, self.pid, SCORES, "Withdrawn rating")
+        self.app.conflict(self.reviewer3, self.pid, "Prior collaboration")
+        self.app.review(
+            self.reviewer, self.pid, {"relevance": 1, "quality": 2}, "Changed opinion"
+        )
+        second = self.app.decide(self.coord, self.pid, "rejected")
+        self.app.publish(self.coord, self.pid, second["id"])
+        view = self.committee_view()
+        self.assertEqual(0, view["completed_reviews"])
+        self.assertTrue(all(a["status"] == "removed" for a in view["assignments"]))
+        self.assertEqual(first, view["decisions"][0]["counted_reviews"])
+        ratings = view["decisions"][1]["counted_reviews"]
+        self.assertEqual(2, len(ratings))
+        self.assertTrue(all(r["version"] == 2 for r in ratings))
+        self.assertNotIn("reviewer3", {r["reviewer_id"] for r in ratings})
+        self.assertIn("Changed opinion", {r["justification"] for r in ratings})
+        self.fails(403, self.app.detail, self.pid, self.reviewer, "reviewer")
+        for private in ("counted_reviews", "Changed opinion", "reviewer3"):
+            self.assertNotIn(private, json.dumps(self.speaker_view()))
+
+    def test_one_acceptance_per_speaker_reserves_before_publication(self) -> None:
         second = self.submitted()
         self.reviewed()
         self.reviewed(second)
@@ -500,12 +655,14 @@ class CFPTests(unittest.TestCase):
         self.assertIsNone(self.event("program.slot_released"))
         self.app.decide(self.coord, second, "accepted")
 
-    def test_same_speaker_may_be_accepted_in_another_edition(self):
+    def test_same_speaker_may_be_accepted_in_another_edition(self) -> None:
         self.publish()
         coord = principal("coord", *COORDINATOR, edition="edition-2")
         speaker = principal("speaker", *SPEAKER, edition="edition-2")
         reviewer = principal("reviewer", *REVIEWER, edition="edition-2")
-        r = self.app.open_round(coord, "edition-2", self.deadline.isoformat(), list(SCORES), 1, 2)
+        r = self.app.open_round(
+            coord, "edition-2", self.deadline.isoformat(), list(SCORES), 1, 2
+        )
         pid = self.app.create(speaker, r["id"], self.content)["id"]
         self.app.submit(speaker, pid)
         self.app.assign(coord, pid, reviewer)
@@ -513,7 +670,7 @@ class CFPTests(unittest.TestCase):
         self.app.close_round(coord, r["id"])
         self.assertEqual("accepted", self.app.decide(coord, pid, "accepted")["outcome"])
 
-    def test_round_closes_once_and_expiry_is_measured_from_publication(self):
+    def test_round_closes_once_and_expiry_is_measured_from_publication(self) -> None:
         self.reviewed()
         with patch("cfp.now", return_value=self.deadline.isoformat()):
             self.assertEqual({"closed": 1, "expired": 0}, self.app.tick())
@@ -529,17 +686,21 @@ class CFPTests(unittest.TestCase):
                 self.speaker_view()["confirmation_deadline"],
             )
             self.assertEqual(0, self.app.tick()["expired"])
-        with patch("cfp.now", return_value=(published_at + timedelta(days=3)).isoformat()):
+        with patch(
+            "cfp.now", return_value=(published_at + timedelta(days=3)).isoformat()
+        ):
             self.fails(409, self.app.confirm, self.speaker, self.pid)
             self.fails(409, self.app.decline, self.speaker, self.pid)
             self.assertEqual({"closed": 0, "expired": 1}, self.app.tick())
-            self.assertEqual(0, self.app.expire_confirmations(self.coord, "edition-1")["expired"])
+            self.assertEqual(
+                0, self.app.expire_confirmations(self.coord, "edition-1")["expired"]
+            )
             self.assertEqual("not_confirmed", self.speaker_view()["status"])
             self.fails(409, self.app.withdraw, self.speaker, self.pid)
             self.assertEqual(1, self.events("speaker.confirmation_expired"))
             self.assertIsNone(self.db.get("SELECT 1 FROM accepted_slots"))
 
-    def test_confirmation_is_pivot_and_slot_release_waits_for_program(self):
+    def test_confirmation_is_pivot_and_slot_release_waits_for_program(self) -> None:
         second = self.submitted()
         self.reviewed(second)
         self.publish()
@@ -574,7 +735,9 @@ class CFPTests(unittest.TestCase):
         self.assertIsNone(self.event("program.slot_released"))
         declined = self.event("speaker.declined_after_confirmation")
         for _ in range(2):
-            self.app.integration_completed("speaker.declined_after_confirmation", declined)
+            self.app.integration_completed(
+                "speaker.declined_after_confirmation", declined
+            )
         self.assertEqual(1, self.events("program.slot_released"))
         self.assertEqual("notifying_release", self.app.saga(self.pid)["state"])
         self.app.decide(self.coord, second, "accepted")
@@ -584,22 +747,31 @@ class CFPTests(unittest.TestCase):
             )
         saga = self.app.saga(self.pid)
         self.assertEqual("compensated", saga["state"])
-        self.assertEqual(1, sum(s["step"] == "slot_release_delivered" for s in saga["steps"]))
+        self.assertEqual(
+            1, sum(s["step"] == "slot_release_delivered" for s in saga["steps"])
+        )
 
-    def test_ack_after_decline_does_not_reverse_compensation(self):
+    def test_ack_after_decline_does_not_reverse_compensation(self) -> None:
         self.publish()
         self.app.confirm(self.speaker, self.pid)
         self.app.decline(self.speaker, self.pid)
         for _ in range(2):
             self.app.integration_completed(
-                "speaker.participation_confirmed", self.event("speaker.participation_confirmed")
+                "speaker.participation_confirmed",
+                self.event("speaker.participation_confirmed"),
             )
         self.assertEqual("releasing_slot", self.app.saga(self.pid)["state"])
         self.assertEqual(
-            1, sum(s["step"] == "confirmation_delivered" for s in self.app.saga(self.pid)["steps"])
+            1,
+            sum(
+                s["step"] == "confirmation_delivered"
+                for s in self.app.saga(self.pid)["steps"]
+            ),
         )
 
-    def test_outer_transaction_rollback_keeps_saga_decision_and_events_consistent(self):
+    def test_outer_transaction_rollback_keeps_saga_decision_and_events_consistent(
+        self,
+    ) -> None:
         self.reviewed()
         self.app.close_round(self.coord, self.rid)
         prior = self.app.saga(self.pid)
@@ -618,324 +790,68 @@ class CFPTests(unittest.TestCase):
             self.fails(409, self.app.decide, self.coord, self.pid, "accepted")
         self.assertEqual(1, self.events("talk.decision_made"))
 
-    def test_restart_preserves_unpublished_decision_and_retries(self):
+    def test_restart_preserves_unpublished_decision_and_retries(self) -> None:
         self.reviewed()
         self.app.close_round(self.coord, self.rid)
         decision = self.app.decide(self.coord, self.pid, "accepted")
-        with tempfile.TemporaryDirectory() as directory:
-            path = str(Path(directory) / "restart.db")
-            with closing(sqlite3.connect(path)) as dest:
-                self.db.db.backup(dest)
-            reopened = Store(path)
-            try:
-                resumed = CFP(reopened)
-                self.assertEqual(self.app.saga(self.pid), resumed.saga(self.pid))
-                self.assertIsNone(
-                    reopened.get("SELECT published_at FROM decisions")["published_at"]
-                )
-                resumed.publish(self.coord, self.pid, decision["id"])
-                resumed.confirm(self.speaker, self.pid)
-            finally:
-                reopened.db.close()
-            restored = Store(path)
-            try:
-                self.assertEqual("notifying", CFP(restored).saga(self.pid)["state"])
-                self.assertEqual(
-                    "pending", restored.get("SELECT status FROM notifications")["status"]
-                )
-                self.assertIsNone(
-                    restored.get("""SELECT delivered_at FROM outbox
-                    WHERE kind='speaker.participation_confirmed'""")["delivered_at"]
-                )
-            finally:
-                restored.db.close()
+        path = self.db.path
+        reopened = Store(path)
+        try:
+            resumed = CFP(reopened)
+            self.assertEqual(self.app.saga(self.pid), resumed.saga(self.pid))
+            self.assertIsNone(
+                reopened.one("SELECT published_at FROM decisions")["published_at"]
+            )
+            resumed.publish(self.coord, self.pid, decision["id"])
+            resumed.confirm(self.speaker, self.pid)
+        finally:
+            reopened.db.close()
+        restored = Store(path)
+        try:
+            self.assertEqual("notifying", CFP(restored).saga(self.pid)["state"])
+            self.assertEqual(
+                "pending", restored.one("SELECT status FROM notifications")["status"]
+            )
+            self.assertIsNone(
+                restored.one("""SELECT delivered_at FROM outbox
+                WHERE kind='speaker.participation_confirmed'""")["delivered_at"]
+            )
+        finally:
+            restored.db.close()
 
-    def test_concurrent_committee_members_can_only_reserve_one_talk(self):
+    def test_concurrent_committee_members_can_only_reserve_one_talk(self) -> None:
         other = self.submitted()
         self.reviewed()
         self.reviewed(other)
         self.app.close_round(self.coord, self.rid)
         start = Barrier(2, timeout=5)
 
-        def reserve(store, pid):
+        def reserve(store: Store, pid: str) -> str:
             start.wait()
             try:
                 return CFP(store).decide(self.coord, pid, "accepted")["outcome"]
             except DomainError as error:
                 return str(error.status)
 
-        with tempfile.TemporaryDirectory() as directory:
-            path = str(Path(directory) / "concurrent.db")
-            with closing(sqlite3.connect(path)) as dest:
-                self.db.db.backup(dest)
-            first, second = Store(path), Store(path)
-            with closing(first.db), closing(second.db), ThreadPoolExecutor(max_workers=2) as pool:
-                results = pool.map(reserve, (first, second), (self.pid, other))
-                self.assertEqual(["409", "accepted"], sorted(results))
-                self.assertEqual(1, first.get("SELECT COUNT(*) FROM decisions")[0])
-                self.assertEqual(1, first.get("SELECT COUNT(*) FROM accepted_slots")[0])
-                self.assertEqual(
-                    1, first.get("SELECT COUNT(*) FROM outbox WHERE kind='talk.decision_made'")[0]
-                )
-
-    def test_old_schema_migrates_without_losing_versions_notes_or_notifications(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = str(Path(directory) / "old.db")
-            old = sqlite3.connect(path)
-            old.executescript(BASELINE)
-            t = self.deadline.isoformat()
-            old.execute(
-                """INSERT INTO rounds VALUES('r','edition-1',?,'["one"]',1,'closed',?)""", (t, t)
+        path = self.db.path
+        first, second = Store(path), Store(path)
+        with (
+            closing(first.db),
+            closing(second.db),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            results = pool.map(reserve, (first, second), (self.pid, other))
+            self.assertEqual(["409", "accepted"], sorted(results))
+            self.assertEqual(1, first.one("SELECT COUNT(*) FROM decisions")[0])
+            self.assertEqual(1, first.one("SELECT COUNT(*) FROM accepted_slots")[0])
+            self.assertEqual(
+                1,
+                first.one(
+                    "SELECT COUNT(*) FROM outbox WHERE kind='talk.decision_made'"
+                )[0],
             )
-            old.execute(
-                "INSERT INTO proposals VALUES('p','r','speaker','revision_pending',5,NULL,?,?)",
-                (t, t),
-            )
-            for v in (1, 2, 3, 4, 5):
-                old.execute(
-                    """INSERT INTO versions VALUES('p',?,'title','text','public','private','["speaker"]',?)""",
-                    (v, t),
-                )
-            old.execute(
-                "INSERT INTO decisions VALUES('d','p',1,'revision_requested','feedback',?)", (t,)
-            )
-            old.execute(
-                "INSERT INTO decisions VALUES('d2','p',3,'revision_requested','feedback',?)", (t,)
-            )
-            old.execute("INSERT INTO notifications VALUES('d','failed',2,'error',NULL)")
-            old.commit()
-            old.close()
-            migrated = Store(path)
-            try:
-                app = CFP(migrated)
-                view = app.detail("p", self.coord, "coordinator")
-                self.assertEqual(3, view["approved_version"])
-                self.assertEqual(
-                    ["approved", "rejected", "approved", "rejected", "pending"],
-                    [v["approval"] for v in view["versions"]],
-                )
-                self.assertEqual([None, 1, 1, 3, 3], [v["base_version"] for v in view["versions"]])
-                self.assertEqual("private", view["current_version"]["committee_notes"])
-                self.assertEqual(t, view["decisions"][0]["published_at"])
-                self.assertEqual(2, view["notifications"][0]["attempts"])
-                self.assertEqual(3, app.approve_revision(self.coord, "p", False)["version"])
-                self.assertEqual(
-                    "feedback",
-                    app.detail("p", self.speaker, "speaker")["decisions"][0]["speaker_feedback"],
-                )
-                app.set_confirmation_days(self.coord, "r", 4)
-                self.assertEqual(4, app.round("r")["confirmation_days"])
-            finally:
-                migrated.db.close()
 
-    def test_legacy_withdrawal_requires_submission_evidence_even_after_prior_migration(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = str(Path(directory) / "withdrawals.db")
-            t = self.deadline.isoformat()
-            with closing(sqlite3.connect(path)) as old, old:
-                old.executescript(BASELINE)
-                old.execute(
-                    """INSERT INTO rounds VALUES('r','edition-1',?,'["one"]',1,'closed',?)""",
-                    (t, t),
-                )
-                for pid in ("private", "submitted", "prior"):
-                    old.execute(
-                        "INSERT INTO proposals VALUES(?,'r','speaker','withdrawn',1,NULL,?,?)",
-                        (pid, t, t),
-                    )
-                    old.execute(
-                        """INSERT INTO versions VALUES(?,1,'title','text','public','private','["speaker"]',?)""",
-                        (pid, t),
-                    )
-                    old.execute(
-                        "INSERT INTO outbox(id,kind,payload,created_at) VALUES(?,'talk.withdrawn',?,?)",
-                        (pid, json.dumps({"proposal_id": pid}), t),
-                    )
-                old.execute(
-                    "INSERT INTO assignments VALUES('private','reviewer','assigned',?)", (t,)
-                )
-                for event_id in ("first", "duplicate"):
-                    old.execute(
-                        "INSERT INTO outbox(id,kind,payload,created_at) VALUES(?,'talk.submitted',?,?)",
-                        (event_id, json.dumps({"proposal_id": "submitted", "version": 1}), t),
-                    )
-                old.execute(
-                    "INSERT INTO outbox(id,kind,payload,created_at) VALUES('malformed','talk.submitted','{',?)",
-                    (t,),
-                )
-            migrated = Store(path)
-            with closing(migrated.db):
-                app = CFP(migrated)
-                self.assertEqual(
-                    ["submitted"], [p["id"] for p in app.list_for(self.coord, "coordinator")]
-                )
-                self.assertEqual(
-                    "withdrawn", app.detail("private", self.speaker, "speaker")["status"]
-                )
-                self.fails(403, app.detail, "private", self.coord, "coordinator")
-                self.fails(403, app.detail, "private", self.reviewer, "reviewer")
-                self.fails(403, app.message, self.coord, "private", "Question", "internal")
-                self.fails(403, app.detail, "prior", self.coord, "coordinator")
-                # Reproduce an already upgraded store with an old submission
-                # record but only a generic migration marker in the saga.
-                with migrated.atomic():
-                    migrated.emit("talk.submitted", {"proposal_id": "prior", "version": 1})
-            for _ in range(2):
-                restored = Store(path)
-                with closing(restored.db):
-                    app = CFP(restored)
-                    self.fails(403, app.detail, "private", self.coord, "coordinator")
-                    for pid in ("submitted", "prior"):
-                        self.assertEqual(
-                            "withdrawn", app.detail(pid, self.coord, "coordinator")["status"]
-                        )
-                        steps = app.saga(pid)["steps"]
-                        self.assertEqual(
-                            ["migration", "legacy_submitted"], [s["step"] for s in steps]
-                        )
-                    self.assertEqual("first", app.saga("submitted")["steps"][-1]["event_id"])
-
-    def test_legacy_acceptances_receive_a_full_window_only_on_explicit_round_update(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = str(Path(directory) / "deadlines.db")
-            t = self.deadline
-            old_time = (t - timedelta(days=60)).isoformat()
-            existing = (t + timedelta(days=20)).isoformat()
-            with closing(sqlite3.connect(path)) as old, old:
-                old.executescript(BASELINE)
-                for rid in ("edition-1", "edition-2"):
-                    old.execute(
-                        """INSERT INTO rounds VALUES(?,?,?,'["one"]',1,'closed',?)""",
-                        (rid, rid, old_time, old_time),
-                    )
-                for pid, rid, status, deadline in (
-                    ("pending", "edition-1", "accepted", None),
-                    ("also_pending", "edition-1", "accepted", None),
-                    ("dated", "edition-1", "accepted", existing),
-                    ("confirmed", "edition-1", "confirmed", None),
-                    ("foreign", "edition-2", "accepted", None),
-                ):
-                    old.execute(
-                        "INSERT INTO proposals VALUES(?,?,?,?,1,?,?,?)",
-                        (pid, rid, pid, status, deadline, old_time, old_time),
-                    )
-            migrated = Store(path)
-            with closing(migrated.db), patch("cfp.now", return_value=t.isoformat()):
-                app = CFP(migrated)
-                self.assertEqual(0, app.tick()["expired"])
-                self.fails(403, app.set_confirmation_days, self.speaker, "edition-1", 3)
-                self.fails(400, app.set_confirmation_days, self.coord, "edition-1", 0)
-                self.assertIsNone(migrated.proposal("pending")["confirmation_deadline"])
-                result = app.set_confirmation_days(self.coord, "edition-1", 3)
-                self.assertEqual(
-                    {"id": "edition-1", "confirmation_days": 3, "assigned_deadlines": 2}, result
-                )
-            restored = Store(path)
-            with (
-                closing(restored.db),
-                patch("cfp.now", return_value=(t + timedelta(days=1)).isoformat()),
-            ):
-                app = CFP(restored)
-                for days in (3, 10):
-                    self.assertEqual(
-                        0,
-                        app.set_confirmation_days(self.coord, "edition-1", days)[
-                            "assigned_deadlines"
-                        ],
-                    )
-                for pid in ("pending", "also_pending"):
-                    self.assertEqual(
-                        (t + timedelta(days=3)).isoformat(),
-                        restored.proposal(pid)["confirmation_deadline"],
-                    )
-                self.assertEqual(existing, restored.proposal("dated")["confirmation_deadline"])
-                for pid in ("confirmed", "foreign"):
-                    self.assertIsNone(restored.proposal(pid)["confirmation_deadline"])
-                with patch("cfp.now", return_value=(t + timedelta(days=3)).isoformat()):
-                    self.assertEqual(2, app.tick()["expired"])
-                    self.assertEqual(0, app.tick()["expired"])
-
-    def test_old_submissions_are_restored_per_snapshot_without_sharing_a_later_draft(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = str(Path(directory) / "old-submissions.db")
-            t = self.deadline.isoformat()
-            with closing(sqlite3.connect(path)) as old, old:
-                old.executescript(BASELINE)
-                old.execute(
-                    """INSERT INTO rounds VALUES('r','edition-1',?,'["one"]',1,'closed',?)""",
-                    (t, t),
-                )
-                for pid, final in (("draft-withdrawn", 2), ("published", 3)):
-                    old.execute(
-                        """INSERT INTO proposals VALUES(?,'r','speaker','withdrawn',?,NULL,?,?)""",
-                        (pid, final, t, t),
-                    )
-                    for version in range(1, final + 1):
-                        old.execute(
-                            """INSERT INTO versions VALUES(?,?,'Title','body','text',?,'["speaker"]',?)""",
-                            (pid, version, f"{pid} v{version}", t),
-                        )
-                    old.execute(
-                        """INSERT INTO outbox(id,kind,payload,created_at) VALUES(?,'talk.submitted',?,?)""",
-                        (pid, json.dumps({"proposal_id": pid, "version": 1}), t),
-                    )
-                old.execute(
-                    """INSERT INTO messages VALUES('m','published',2,'speaker','speaker','v2 discussion',?)""",
-                    (t,),
-                )
-            first = Store(path)
-            with closing(first.db):
-                app = CFP(first)
-                self.fails(403, app.detail, "draft-withdrawn", self.coord, "coordinator")
-                self.assertEqual([], app.list_for(self.coord, "coordinator"))
-                with first.atomic():
-                    # Mimic a previous upgrade that only imported the first
-                    # event and guessed a version for a different submission.
-                    for version in (2, 2, 3):
-                        first.emit(
-                            "talk.submitted", {"proposal_id": "published", "version": version}
-                        )
-                    unverified = first.emit("talk.submitted", {"proposal_id": "draft-withdrawn"})
-                    first.db.execute(
-                        """INSERT INTO saga_steps(proposal_id,version,step,state,event_id,created_at)
-                        VALUES('draft-withdrawn',2,'legacy_submitted','compensated',?,?)""",
-                        (unverified, t),
-                    )
-                    for version in (True, "2", 2.5):
-                        first.emit(
-                            "talk.submitted", {"proposal_id": "draft-withdrawn", "version": version}
-                        )
-            for _ in range(2):
-                restored = Store(path)
-                with closing(restored.db):
-                    app = CFP(restored)
-                    self.fails(403, app.detail, "draft-withdrawn", self.coord, "coordinator")
-                    self.fails(
-                        403, app.message, self.coord, "draft-withdrawn", "Question", "internal"
-                    )
-                    self.assertEqual(
-                        "legacy_unverified", app.saga("draft-withdrawn")["steps"][-1]["step"]
-                    )
-                    self.assertEqual(
-                        ["published"], [p["id"] for p in app.list_for(self.coord, "coordinator")]
-                    )
-                    public = app.detail("published", self.coord, "coordinator")
-                    self.assertEqual([1, 2, 3], [v["version"] for v in public["versions"]])
-                    self.assertEqual(
-                        [1, 2, 3],
-                        [
-                            s["version"]
-                            for s in public["saga"]["steps"]
-                            if s["step"] == "legacy_submitted"
-                        ],
-                    )
-                    self.assertEqual(["v2 discussion"], [m["body"] for m in public["messages"]])
-                    self.assertEqual(
-                        "v2 discussion",
-                        app.detail("published", self.speaker, "speaker")["messages"][0]["body"],
-                    )
-
-    def test_invalid_stored_reviews_do_not_meet_the_decision_threshold(self):
+    def test_invalid_stored_reviews_do_not_meet_the_decision_threshold(self) -> None:
         self.reviewed()
         self.app.close_round(self.coord, self.rid)
         bad = [
@@ -955,66 +871,34 @@ class CFPTests(unittest.TestCase):
                 raw = json.dumps(scores) if scores is not None else "{"
                 with self.db.atomic():
                     self.db.db.execute(
-                        """UPDATE reviews SET scores=?,justification=?
-                        WHERE proposal_id=? AND reviewer_id='reviewer2'""",
+                        """UPDATE reviews SET scores=%s,justification=%s
+                        WHERE proposal_id=%s AND reviewer_id='reviewer2'""",
                         (raw, reason, self.pid),
                     )
                 view = self.committee_view()
                 self.assertEqual(1, view["completed_reviews"])
                 self.assertEqual(2, len(view["reviews"]))
                 self.assertFalse(
-                    next(r["counted"] for r in view["reviews"] if r["reviewer_id"] == "reviewer2")
+                    next(
+                        r["counted"]
+                        for r in view["reviews"]
+                        if r["reviewer_id"] == "reviewer2"
+                    )
                 )
                 self.fails(409, self.app.decide, self.coord, self.pid, "accepted")
                 self.assertEqual(
-                    raw, self.db.get("SELECT scores FROM reviews WHERE reviewer_id='reviewer2'")[0]
+                    raw,
+                    self.db.one(
+                        "SELECT scores FROM reviews WHERE reviewer_id='reviewer2'"
+                    )[0],
                 )
         with self.db.atomic():
             self.db.db.execute("""UPDATE reviews SET scores='{"relevance":4.0,"quality":5.0}',
                 justification='Legacy HTTP values' WHERE reviewer_id='reviewer2'""")
         self.assertEqual(2, self.committee_view()["completed_reviews"])
-        self.assertEqual("accepted", self.app.decide(self.coord, self.pid, "accepted")["outcome"])
-
-    def test_legacy_pending_outbox_resumes_instead_of_skipping_program_ack(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = str(Path(directory) / "old.db")
-            old = sqlite3.connect(path)
-            old.executescript(BASELINE)
-            t = self.deadline.isoformat()
-            old.execute(
-                """INSERT INTO rounds VALUES('r','edition-1',?,'["one"]',1,'closed',?)""", (t, t)
-            )
-            for pid, status, event in (
-                ("x", "confirmed", "speaker.participation_confirmed"),
-                ("y", "declined_after_confirmation", "speaker.declined_after_confirmation"),
-            ):
-                old.execute(
-                    "INSERT INTO proposals VALUES(?,'r',?,?,1,NULL,?,?)", (pid, pid, status, t, t)
-                )
-                old.execute(
-                    "INSERT INTO outbox(id,kind,payload,created_at) VALUES(?,?,?,?)",
-                    (pid, event, json.dumps({"proposal_id": pid}), t),
-                )
-            old.commit()
-            old.close()
-            migrated = Store(path)
-            try:
-                app = CFP(migrated)
-                self.assertEqual("notifying", app.saga("x")["state"])
-                self.assertEqual("releasing_slot", app.saga("y")["state"])
-                self.assertEqual(2, migrated.get("SELECT COUNT(*) FROM accepted_slots")[0])
-                app.integration_completed("speaker.participation_confirmed", {"proposal_id": "x"})
-                app.integration_completed(
-                    "speaker.declined_after_confirmation", {"proposal_id": "y"}
-                )
-                self.assertEqual("completed", app.saga("x")["state"])
-                self.assertEqual("notifying_release", app.saga("y")["state"])
-                self.assertIsNotNone(
-                    migrated.get("SELECT 1 FROM outbox WHERE kind='program.slot_released'")
-                )
-                self.assertEqual(1, migrated.get("SELECT COUNT(*) FROM accepted_slots")[0])
-            finally:
-                migrated.db.close()
+        self.assertEqual(
+            "accepted", self.app.decide(self.coord, self.pid, "accepted")["outcome"]
+        )
 
 
 if __name__ == "__main__":

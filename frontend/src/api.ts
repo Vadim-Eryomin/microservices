@@ -53,6 +53,12 @@ export async function authenticate(path: string, body: unknown) {
   sessionStorage.setItem(key, response.access_token);
 }
 
+export class ApiError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 export async function api<T = unknown>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const anonymous =
     path.startsWith('/api/public/') || ['/auth/login', '/auth/register', '/auth/registration'].includes(path);
@@ -86,7 +92,7 @@ export async function api<T = unknown>(path: string, method = 'GET', body?: unkn
       throw new Error('Сессия истекла. Войдите ещё раз.');
     }
     if (response.status === 429) throw new Error('Слишком много запросов. Попробуйте через минуту.');
-    if (typeof result?.detail === 'string') throw new Error(result.detail);
+    if (typeof result?.detail === 'string') throw new ApiError(response.status, result.detail);
     throw new Error('Сервис временно недоступен. Повторите попытку.');
   }
 }

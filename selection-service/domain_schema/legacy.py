@@ -1,10 +1,9 @@
-"""SQLite schema and additive migrations. Run inside Store.atomic()."""
+"""Upgrade a private snapshot for the one-way offline importer only."""
 
 import os
 import sqlite3
 
-# Keep the original table definitions as the migration baseline. New databases
-# and installations with existing CFP volumes follow the same upgrade path.
+# Keep the original table definitions as the migration baseline.
 BASELINE = """
 CREATE TABLE IF NOT EXISTS rounds(
   id TEXT PRIMARY KEY, edition_id TEXT NOT NULL UNIQUE, deadline TEXT NOT NULL,
@@ -65,7 +64,11 @@ ADDITIONS = {
     },
     "proposals": {"approved_version": "INTEGER NOT NULL DEFAULT 1"},
     "decisions": {"published_at": "TEXT", "previous_status": "TEXT"},
-    "outbox": {"published_at": "TEXT", "next_attempt_at": "TEXT", "dead_lettered_at": "TEXT"},
+    "outbox": {
+        "published_at": "TEXT",
+        "next_attempt_at": "TEXT",
+        "dead_lettered_at": "TEXT",
+    },
     "notifications": {"next_attempt_at": "TEXT"},
 }
 
@@ -76,6 +79,14 @@ CREATE TABLE IF NOT EXISTS commands(
 CREATE TABLE IF NOT EXISTS accepted_slots(
   round_id TEXT NOT NULL REFERENCES rounds(id), speaker_id TEXT NOT NULL,
   proposal_id TEXT NOT NULL UNIQUE REFERENCES proposals(id), PRIMARY KEY(round_id,speaker_id));
+CREATE TABLE IF NOT EXISTS acceptance_resolutions(
+  replaced_id TEXT PRIMARY KEY REFERENCES proposals(id),
+  retained_id TEXT NOT NULL REFERENCES proposals(id),
+  actor TEXT NOT NULL, resolved_at TEXT NOT NULL, CHECK (replaced_id<>retained_id));
+CREATE TABLE IF NOT EXISTS decision_reviews(
+  decision_id TEXT NOT NULL REFERENCES decisions(id), reviewer_id TEXT NOT NULL,
+  scores TEXT NOT NULL, justification TEXT NOT NULL, created_at TEXT NOT NULL,
+  PRIMARY KEY(decision_id,reviewer_id));
 CREATE TABLE IF NOT EXISTS sagas(
   proposal_id TEXT PRIMARY KEY REFERENCES proposals(id), state TEXT NOT NULL,
   pivot_at TEXT, updated_at TEXT NOT NULL);
@@ -83,6 +94,14 @@ CREATE TABLE IF NOT EXISTS saga_steps(
   id INTEGER PRIMARY KEY, proposal_id TEXT NOT NULL REFERENCES sagas(proposal_id),
   version INTEGER NOT NULL, step TEXT NOT NULL, state TEXT NOT NULL,
   event_id TEXT REFERENCES outbox(id), created_at TEXT NOT NULL);
+CREATE VIEW IF NOT EXISTS active_acceptances AS
+  SELECT p.round_id,p.speaker_id,p.id AS proposal_id,
+         CASE WHEN s.state='releasing_slot' THEN 'releasing_slot' ELSE p.status END AS status
+    FROM proposals p LEFT JOIN sagas s ON s.proposal_id=p.id
+   WHERE p.status IN ('accepted','confirmed') OR s.state='releasing_slot'
+      OR (p.status='decision_pending' AND EXISTS (
+          SELECT 1 FROM decisions d WHERE d.proposal_id=p.id
+             AND d.outcome='accepted' AND d.published_at IS NULL));
 CREATE INDEX IF NOT EXISTS saga_history ON saga_steps(proposal_id,id);
 CREATE INDEX IF NOT EXISTS proposal_round_speaker ON proposals(round_id,speaker_id,status);
 CREATE INDEX IF NOT EXISTS reviewer_assignments ON assignments(reviewer_id,status);
@@ -98,7 +117,9 @@ CREATE INDEX IF NOT EXISTS event_queue ON outbox(delivered_at,next_attempt_at);
 def initialize(db: sqlite3.Connection) -> None:
     # executescript would implicitly commit the caller's transaction.
     legacy = (
-        db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sagas'").fetchone()
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sagas'"
+        ).fetchone()
         is None
     )
     for statement in BASELINE.split(";"):
@@ -115,7 +136,9 @@ def initialize(db: sqlite3.Connection) -> None:
                 if column == "confirmation_days":
                     old_default = os.getenv("CONFIRMATION_DAYS", "")
                     if old_default.isdigit() and 0 < int(old_default) <= 36500:
-                        db.execute("UPDATE rounds SET confirmation_days=?", (int(old_default),))
+                        db.execute(
+                            "UPDATE rounds SET confirmation_days=?", (int(old_default),)
+                        )
                 if column == "approved_version":
                     _restore_versions(db)
     for statement in WORKFLOW.split(";"):
@@ -124,16 +147,23 @@ def initialize(db: sqlite3.Connection) -> None:
     if legacy:
         _restore_workflows(db)
     _restore_submission_evidence(db)
+    # Also restore a missing reservation if an earlier release of a legacy
+    # duplicate removed its pair's only slot. Never infer the winner from this
+    # row. The confirmation command checks all active proposals atomically.
+    db.execute("""INSERT OR IGNORE INTO accepted_slots(round_id,speaker_id,proposal_id)
+        SELECT round_id,speaker_id,proposal_id FROM active_acceptances
+        ORDER BY status='accepted',proposal_id""")
 
 
 def _restore_submission_evidence(db: sqlite3.Connection) -> None:
     # In v1 an edit could return a submitted proposal to draft. Only an
     # explicit (proposal, version) pair proves that snapshot was submitted.
     submissions = """WITH submissions AS (
-        SELECT e.rowid AS seq,e.id,e.created_at,
+        SELECT e.rowid AS seq,e.id,e.created_at,e.kind,
                json_extract(e.payload,'$.proposal_id') AS pid,
                json_extract(e.payload,'$.version') AS version
-        FROM outbox e WHERE e.kind='talk.submitted' AND CASE WHEN json_valid(e.payload)
+        FROM outbox e WHERE e.kind IN ('talk.submitted','talk.revision_approved')
+          AND CASE WHEN json_valid(e.payload)
             THEN json_type(e.payload,'$.proposal_id')='text'
              AND json_type(e.payload,'$.version')='integer'
              AND json_extract(e.payload,'$.version')>0 ELSE 0 END
@@ -145,6 +175,7 @@ def _restore_submission_evidence(db: sqlite3.Connection) -> None:
         + """
         UPDATE saga_steps SET step='legacy_unverified' WHERE step='legacy_submitted'
         AND NOT EXISTS (SELECT 1 FROM submissions e WHERE e.id=saga_steps.event_id
+            AND e.kind='talk.submitted'
             AND e.pid=saga_steps.proposal_id AND e.version=saga_steps.version)"""
     )
     db.execute(
@@ -157,15 +188,17 @@ def _restore_submission_evidence(db: sqlite3.Connection) -> None:
     db.execute(
         submissions
         + """, first_events AS (
-            SELECT MIN(seq) AS first_event FROM submissions GROUP BY pid,version)
+            SELECT MIN(seq) AS first_event FROM submissions GROUP BY pid,version,kind)
         INSERT INTO saga_steps(proposal_id,version,step,state,event_id,created_at)
-        SELECT e.pid,e.version,'legacy_submitted',s.state,e.id,e.created_at
+        SELECT e.pid,e.version,
+               CASE e.kind WHEN 'talk.submitted' THEN 'legacy_submitted' ELSE e.kind END,
+               s.state,e.id,e.created_at
         FROM first_events x JOIN submissions e ON e.seq=x.first_event
         JOIN versions v ON v.proposal_id=e.pid AND v.version=e.version
         JOIN sagas s ON s.proposal_id=e.pid
         WHERE NOT EXISTS(SELECT 1 FROM saga_steps h
                          WHERE h.proposal_id=e.pid AND h.version=e.version
-                           AND h.step IN ('talk.submitted','legacy_submitted'))
+                           AND (h.step=e.kind OR (e.kind='talk.submitted' AND h.step='legacy_submitted')))
         ORDER BY e.seq"""
     )
 
@@ -179,7 +212,9 @@ def _restore_versions(db: sqlite3.Connection) -> None:
                        AND d.outcome='revision_requested' ORDER BY d.version DESC LIMIT 1),
                       CASE WHEN status='revision_pending' THEN MAX(1,version-1) ELSE version END)
         ELSE version END""")
-    db.execute("UPDATE proposals SET version=approved_version WHERE status='revision_requested'")
+    db.execute(
+        "UPDATE proposals SET version=approved_version WHERE status='revision_requested'"
+    )
     db.execute("""UPDATE versions SET base_version=version-1 WHERE version>1""")
     # In v1 a post-deadline edit could only follow a revision request. An
     # intermediate snapshot that never reached another decision was rejected.
@@ -234,12 +269,6 @@ def _restore_workflows(db: sqlite3.Connection) -> None:
                  AND kind='speaker.participation_confirmed'),updated_at) END,
             updated_at
         FROM proposals WHERE status<>'draft'""")
-    # Old volumes can contain multiple accepted talks per speaker. Keep all
-    # historical rows intact. The command handler also checks for such rows.
-    db.execute("""INSERT OR IGNORE INTO accepted_slots(round_id,speaker_id,proposal_id)
-        SELECT p.round_id,p.speaker_id,p.id FROM proposals p JOIN sagas s ON s.proposal_id=p.id
-        WHERE p.status IN ('accepted','confirmed') OR s.state='releasing_slot'
-        ORDER BY p.updated_at""")
     db.execute("""INSERT INTO saga_steps(proposal_id,version,step,state,created_at)
         SELECT s.proposal_id,p.version,'migration',s.state,s.updated_at
         FROM sagas s JOIN proposals p ON p.id=s.proposal_id

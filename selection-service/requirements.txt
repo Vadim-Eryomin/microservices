@@ -6,3 +6,5 @@ httpx==0.28.1
 confluent-kafka==2.16.2
 jsonschema==4.26.0
 rfc3339-validator==0.1.4
+
+psycopg[binary]==3.3.10

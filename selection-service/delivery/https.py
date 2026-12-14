@@ -5,14 +5,15 @@ from __future__ import annotations
 import json
 import os
 import re
-import sqlite3
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
 import httpx
 
-from cfp import now
-from delivery_adapters import DECLINED, mail_message
+from cfp import Row, now
+
+from .adapters import mail_message
+from .contracts import DECLINED, Event
 
 
 class GatewayError(Exception):
@@ -42,9 +43,9 @@ def _endpoint(name: str) -> tuple[httpx.URL, str]:
 
 
 class HTTPSProviders:
-    """The delivery thread alone polls results and writes acknowledgements to SQLite."""
+    """The delivery thread alone polls results and writes acknowledgements to PostgreSQL."""
 
-    def __init__(self, transport: httpx.BaseTransport | None = None):
+    def __init__(self, transport: httpx.BaseTransport | None = None) -> None:
         self._endpoints = {
             name: _endpoint(name.upper()) for name in ("program", "crm", "mail")
         }
@@ -70,17 +71,17 @@ class HTTPSProviders:
         self._pool.shutdown(wait=True, cancel_futures=True)
         self._client.close()
 
-    def consume(self, consumer: str, event: dict) -> bool:
+    def consume(self, consumer: str, event: Event) -> bool:
         expected = "applied"
         if consumer == "program":
             expected = "released" if event["kind"] == DECLINED else "confirmed"
         return self._submit(consumer, "event_id", event, expected) is not None
 
-    def send_mail(self, decision: sqlite3.Row) -> str | None:
+    def send_mail(self, decision: Row) -> str | None:
         return self._submit("mail", "decision_id", mail_message(decision), "sent")
 
     def _submit(
-        self, name: str, field: str, message: dict, expected: str
+        self, name: str, field: str, message: Event, expected: str
     ) -> str | None:
         # Keep a slow provider from starving the other two. All unscheduled work
         # stays in the durable queues, including requests interrupted at shutdown.
@@ -98,7 +99,7 @@ class HTTPSProviders:
         del jobs[key]
         return job.result()
 
-    def _post(self, name: str, field: str, message: dict, expected: str) -> str:
+    def _post(self, name: str, field: str, message: Event, expected: str) -> str:
         url, token = self._endpoints[name]
         key = message[field]
         deadline = time.monotonic() + 3

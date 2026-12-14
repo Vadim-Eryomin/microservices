@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
-import { BrowserRouter, Route, Routes, Link, useLocation } from 'react-router-dom';
+import { createBrowserRouter, createRoutesFromElements, Route, Link, Outlet, RouterProvider, useLocation } from 'react-router-dom';
 import { PublicPage, AuthPage, ApplicationGate } from './public';
 import { Loading } from './ui';
 import { AccountLayout } from './layout';
@@ -23,7 +23,14 @@ function App() {
   }, [pathname, hash]);
   return (
     <Suspense fallback={<Loading />}>
-      <Routes>
+      <Outlet />
+    </Suspense>
+  );
+}
+
+const router = createBrowserRouter(
+  createRoutesFromElements(
+    <Route element={<App />}>
         <Route path="/" element={<PublicPage />} />
         <Route path="/public" element={<PublicPage />} />
         <Route path="/login" element={<AuthPage register={false} key="login" />} />
@@ -47,13 +54,8 @@ function App() {
             </main>
           }
         />
-      </Routes>
-    </Suspense>
-  );
-}
-
-createRoot(document.getElementById('root')!).render(
-  <BrowserRouter>
-    <App />
-  </BrowserRouter>,
+    </Route>
+  )
 );
+
+createRoot(document.getElementById('root')!).render(<RouterProvider router={router} />);

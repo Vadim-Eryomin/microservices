@@ -11,11 +11,14 @@ import {
   Users,
 } from 'lucide-react';
 import { can, dateTime, useUser } from './api';
+import { useUnsavedChanges } from './navigation';
+import { Status } from './ui';
 import {
   authorNames,
   fields,
   requiredFields,
   type ActionProps,
+  type Content,
   type Proposal,
   type Version,
 } from './proposal-model';
@@ -23,7 +26,7 @@ import {
 const labels = { ...fields, authors: 'Авторы', committee_notes: 'Материалы для комитета' };
 type Item = keyof typeof labels;
 
-function value(proposal: Proposal, version: Version, key: Item) {
+function value(proposal: Proposal, version: Content, key: Item) {
   if (key === 'authors') return authorNames(proposal, version);
   if (key === 'duration_minutes') return version[key] ? `${version[key]} мин` : '';
   return version[key];
@@ -98,9 +101,6 @@ export function RevisionDiff({ proposal }: { proposal: Proposal }) {
   const current = proposal.current_version;
   const approved = proposal.versions.find((v) => v.version === proposal.approved_version);
   if (!approved || current.version === approved.version) return null;
-  const changed = visibleFields(proposal).filter((key) =>
-    key === 'authors' ? approved.authors.join() !== current.authors.join() : approved[key] !== current[key],
-  );
   return (
     <section className="panel proposal-section proposal-changes">
       <h2>
@@ -111,15 +111,30 @@ export function RevisionDiff({ proposal }: { proposal: Proposal }) {
         Версия {current.version} на согласовании. Изменения показаны относительно согласованной версии{' '}
         {approved.version}.
       </p>
+      <Changes proposal={proposal} first={approved} second={current} firstLabel={`Согласовано · версия ${approved.version}`} secondLabel={`Предлагается · версия ${current.version}`} />
+    </section>
+  );
+}
+
+function Changes({proposal, first, second, firstLabel, secondLabel}: {
+  proposal: Proposal;
+  first: Content;
+  second: Content;
+  firstLabel: string;
+  secondLabel: string;
+}) {
+  const changed = visibleFields(proposal).filter((key) =>
+    key === 'authors' ? JSON.stringify(first.authors) !== JSON.stringify(second.authors) : first[key] !== second[key],
+  );
+  return (
+    <>
       {changed.map((key) => (
         <div className="proposal-entry" key={key}>
           <h3>{labels[key]}</h3>
           <div className="proposal-diff">
-            {[approved, current].map((version, index) => (
-              <div key={version.version}>
-                <div className="proposal-caption">
-                  {index ? 'Предлагается' : 'Согласовано'} · версия {version.version}
-                </div>
+            {[first, second].map((version, index) => (
+              <div key={index}>
+                <div className="proposal-caption">{index ? secondLabel : firstLabel}</div>
                 <p className="proposal-copy">{value(proposal, version, key) || 'Не указано'}</p>
               </div>
             ))}
@@ -127,7 +142,20 @@ export function RevisionDiff({ proposal }: { proposal: Proposal }) {
         </div>
       ))}
       {!changed.length && <p className="proposal-caption">В видимой части заявки изменений нет.</p>}
-    </section>
+    </>
+  );
+}
+
+export function StaleComparison({ latest, local }: { latest: Proposal; local: Content }) {
+  return (
+    <>
+      <div className="actions">
+        <Status status={latest.status} />
+        <span className="proposal-caption">Сейчас в кабинете версия {latest.version}</span>
+      </div>
+      <Changes proposal={latest} first={latest.current_version} second={local}
+        firstLabel="Сейчас в кабинете" secondLabel="В этой вкладке" />
+    </>
   );
 }
 
@@ -168,6 +196,7 @@ export function Discussion({ proposal, busy, run }: ActionProps) {
   const [channel, setChannel] = useState<Channel>(speaker ? 'speaker' : 'internal');
   // Keep the text in each channel separate to prevent accidental publication of internal comments.
   const [drafts, setDrafts] = useState({ speaker: '', internal: '' });
+  useUnsavedChanges(!!(drafts.speaker || drafts.internal));
   const publishedVersions = proposal.versions.filter((v) => v.discussion_allowed !== false);
   const [version, setVersion] = useState(proposal.version);
   const allow = can(user, speaker ? 'discussion.speaker' : 'discussion.internal', proposal.round.edition_id);
@@ -205,7 +234,7 @@ export function Discussion({ proposal, busy, run }: ActionProps) {
           ? 'Вы'
           : speaker
             ? 'Программный комитет'
-            : proposal.names[message.author_id] ||
+            : (message.author_id && proposal.names[message.author_id]) ||
               (message.author_id === proposal.speaker_id ? 'Спикер' : 'Участник комитета');
         return (
           <article className={`proposal-message${me ? ' mine' : ''}`} key={`${message.created_at}-${index}`}>

@@ -40,6 +40,7 @@ export type Decision = {
   speaker_feedback: string;
   created_at: string;
   published_at: string | null;
+  counted_reviews?: Review[] | null;
 };
 
 export type Proposal = {
@@ -51,6 +52,8 @@ export type Proposal = {
   names: Record<string, string>;
   status: string;
   changes_locked?: boolean;
+  acceptance_conflict?: boolean;
+  acceptance_candidates?: { id: string; title: string; status: string }[];
   confirmation_deadline: string | null;
   updated_at: string;
   version: number;
@@ -58,7 +61,7 @@ export type Proposal = {
   current_version: Version;
   versions: Version[];
   messages: {
-    author_id: string;
+    author_id: string | null;
     version: number;
     visibility: 'internal' | 'speaker';
     body: string;
@@ -98,7 +101,7 @@ export function isOpen(round: Round) {
   return round.status === 'open' && Date.parse(round.deadline) > Date.now();
 }
 
-export function authorNames(proposal: Proposal, version: Version) {
+export function authorNames(proposal: Proposal, version: Content) {
   return version.authors
     .map((id) => proposal.names[id] || (id === proposal.speaker_id ? 'Спикер' : 'Соавтор'))
     .join(', ');

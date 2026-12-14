@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -13,7 +13,9 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { api, can, dateTime, useUser, type Round } from './api';
+import { api, ApiError, can, dateTime, useUser, type Round } from './api';
+import { useUnsavedChanges } from './navigation';
+import { StaleComparison } from './proposal-content';
 import { fields, isOpen, missingFields, requiredFields, type Content, type Proposal } from './proposal-model';
 
 type EditorProps = {
@@ -25,6 +27,7 @@ type EditorProps = {
 
 type Field = keyof typeof fields;
 type TextField = Exclude<Field, 'duration_minutes'>;
+type Saved = Pick<Proposal, 'id' | 'status' | 'version'> & { unchanged?: boolean };
 
 const hints: Record<TextField, string> = {
   title: 'Как ускорить сборку',
@@ -47,7 +50,7 @@ function initialContent(proposal: Proposal | undefined, userId: string): Content
     format: version?.format ?? '',
     duration_minutes: version?.duration_minutes ?? null,
     language: version?.language ?? '',
-    authors: [...new Set([userId, ...(version?.authors ?? [])])],
+    authors: version?.authors.includes(userId) ? version.authors : [userId, ...(version?.authors ?? [])],
   };
 }
 
@@ -66,27 +69,33 @@ export function ProposalEditor({ round, proposal, onCancel, onSaved }: EditorPro
   const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState(false);
   const [validating, setValidating] = useState(false);
+  const [staleId, setStaleId] = useState('');
+  const [latest, setLatest] = useState<Proposal>();
+  const staleNotice = useRef<HTMLElement>(null);
   const missing = missingFields(content);
-  const disabled = busy || checking;
-
-  const dirty =
-    Boolean(email) || JSON.stringify(content) !== JSON.stringify(initialContent(proposal, user.id));
+  const disabled = busy || checking || !!staleId;
+  const changed = Boolean(content.committee_notes?.trim()) ||
+    JSON.stringify({...content, committee_notes: undefined}) !== JSON.stringify(initialContent(proposal, user.id));
+  const guard = useUnsavedChanges(changed || Boolean(email));
   const leave = () => {
-    if (
-      !dirty ||
-      window.confirm('Выйти без сохранения? Чтобы сохранить изменения, нажмите «Отмена» и сохраните заявку.')
-    )
-      onCancel();
+    if (guard.discard()) onCancel();
   };
   useEffect(() => {
-    if (!dirty || busy) return;
-    function warn(event: BeforeUnloadEvent) {
-      event.preventDefault();
-      event.returnValue = true;
+    if (staleId) staleNotice.current?.focus();
+  }, [staleId]);
+
+  async function compareLatest(id: string) {
+    setStaleId(id);
+    setBusy(true);
+    setError('');
+    try {
+      setLatest(await api<Proposal>(`/api/proposals/${id}`));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Не удалось загрузить текущую версию.');
+    } finally {
+      setBusy(false);
     }
-    window.addEventListener('beforeunload', warn);
-    return () => window.removeEventListener('beforeunload', warn);
-  }, [dirty, busy]);
+  }
 
   async function addAuthor() {
     if (!email.trim() || disabled) return;
@@ -120,6 +129,7 @@ export function ProposalEditor({ round, proposal, onCancel, onSaved }: EditorPro
     if (disabled) return;
     setError('');
     const submit = draft && (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'submit';
+    if (proposal && !submit && !changed) return;
     const requireComplete = submit || !draft;
     setValidating(requireComplete);
     if (requireComplete && missing.length) {
@@ -149,38 +159,44 @@ export function ProposalEditor({ round, proposal, onCancel, onSaved }: EditorPro
     if (draft && late) return;
 
     setBusy(true);
+    let saved: Saved | undefined;
     try {
       const payload = {
         ...content,
         // A speaker cannot read previous committee materials. Omit blank replacements.
         committee_notes: content.committee_notes?.trim() || undefined,
         base_version: proposal?.version,
+        expected_status: proposal?.status,
       };
-      type Saved = Pick<Proposal, 'id' | 'status'>;
-      const saved = proposal
-        ? await api<Saved>(`/api/proposals/${proposal.id}/content`, 'PUT', payload)
+      saved = proposal
+        ? changed
+          ? await api<Saved>(`/api/proposals/${proposal.id}/content`, 'PUT', payload)
+          : proposal
         : await api<Saved>(`/api/rounds/${round.id}/proposals`, 'POST', payload);
       if (submit) {
-        try {
-          await api(`/api/proposals/${saved.id}/submit`, 'POST');
-        } catch (reason) {
-          // Creation succeeded. Continue from this draft so a retry cannot create a duplicate.
-          const detail =
-            reason instanceof Error ? reason.message : 'Проверьте статус заявки и повторите попытку.';
-          onSaved(saved.id, '', `Черновик сохранён. Не удалось подтвердить подачу. ${detail}`);
-          return;
-        }
+        await api(`/api/proposals/${saved.id}/submit`, 'POST', {version: saved.version});
       }
       const notice = submit
         ? 'Заявка подана.'
+        : saved.unchanged
+          ? 'Изменений нет. Текущая версия сохранена.'
         : draft
           ? 'Черновик сохранён.'
           : saved.status === 'revision_pending'
             ? 'Правки отправлены на согласование.'
             : 'Новая версия сохранена.';
+      guard.saved();
       onSaved(saved.id, notice);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Не удалось сохранить заявку. Повторите попытку.');
+      const message = reason instanceof Error ? reason.message : 'Не удалось сохранить заявку. Повторите попытку.';
+      const id = saved?.id ?? proposal?.id;
+      if (id && reason instanceof ApiError && reason.status === 409) {
+        await compareLatest(id);
+      } else if (saved) {
+        // Continue from the existing draft even when submission failed after creation.
+        guard.saved();
+        onSaved(saved.id, '', `Не удалось подтвердить подачу. ${message}`);
+      } else setError(message);
     } finally {
       setBusy(false);
     }
@@ -223,11 +239,30 @@ export function ProposalEditor({ round, proposal, onCancel, onSaved }: EditorPro
       <header className="proposal-head">
         <h1>{proposal ? (late ? 'Предложить правки' : 'Редактирование заявки') : 'Новая заявка'}</h1>
         <p className="muted">{round.title}</p>
-        <a className="proposal-shortcut" href="#proposal-save">
+        <button type="button" className="proposal-back proposal-shortcut" onClick={() => document.getElementById('proposal-save')?.scrollIntoView()}>
           {draft ? 'К сохранению и подаче' : late ? 'К согласованию' : 'К сохранению'}
           <ArrowDown size={16} />
-        </a>
+        </button>
       </header>
+      {staleId && (
+        <section className="panel proposal-section" tabIndex={-1} ref={staleNotice}>
+          <div className="proposal-warning" role="alert">
+            <h2>Проверьте актуальную заявку</h2>
+            <p>Пока вы редактировали заявку, её состояние изменилось. Ввод остался в этой вкладке. Скопируйте нужные правки перед переходом к актуальной версии.</p>
+          </div>
+          {latest && <StaleComparison latest={{...latest,names:{...names,...latest.names}}} local={content} />}
+          {content.committee_notes?.trim() && <p className="proposal-caption">Закрытые материалы не показаны в сравнении. Ваш текст остался в поле «Дополнительная информация».</p>}
+          {error && <p role="alert" className="error">{error}</p>}
+          <div className="actions">
+            <button type="button" className="btn primary" disabled={busy} onClick={() => {
+              if (guard.discard()) onSaved(staleId, '');
+            }}>Открыть актуальную заявку</button>
+            <button type="button" className="btn" disabled={busy} onClick={() => compareLatest(staleId)}>
+              {busy ? 'Сравниваем…' : 'Обновить сравнение'}
+            </button>
+          </div>
+        </section>
+      )}
       <div className="proposal-grid">
         <fieldset
           className="proposal-fields stack"
@@ -356,7 +391,7 @@ export function ProposalEditor({ round, proposal, onCancel, onSaved }: EditorPro
               <span className="proposal-caption">
                 {proposal
                   ? 'Оставьте поле пустым, чтобы сохранить прежние материалы. Введённый текст заменит их.'
-                  : 'Необязательно. После сохранения материалы доступны только комитету и назначенным рецензентам.'}
+                  : 'Необязательно. После подачи материалы доступны только комитету и назначенным рецензентам.'}
               </span>
               <textarea
                 name="committee_notes"
@@ -412,7 +447,8 @@ export function ProposalEditor({ round, proposal, onCancel, onSaved }: EditorPro
                     : 'Обновлённая версия сразу заменит текущую. Рецензенты оценят её заново.'}
                 </p>
               ))}
-            {error && (
+            {staleId && <p className="proposal-warning">Сохранение приостановлено. Сравнение с актуальной заявкой находится в начале страницы.</p>}
+            {!staleId && error && (
               <p className="error" role="alert">
                 {error}
               </p>
@@ -428,7 +464,7 @@ export function ProposalEditor({ round, proposal, onCancel, onSaved }: EditorPro
                 className={draft ? 'btn' : 'btn primary'}
                 type="submit"
                 value="save"
-                disabled={disabled}
+                disabled={disabled || (!!proposal && !changed)}
               >
                 {draft ? <Save size={17} /> : <Check size={17} />}
                 {busy

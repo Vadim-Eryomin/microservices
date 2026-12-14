@@ -3,6 +3,7 @@ import { CalendarRange, Files, LogOut, Menu, Users, X } from 'lucide-react';
 import { Link, Navigate, NavLink, Outlet, useLocation } from 'react-router-dom';
 import { api, can, loggedIn, Session, signOut, useLoad, type User } from './api';
 import { Failure, Loading, Logo } from './ui';
+import { DirtyForms, useNavigationGuard } from './navigation';
 
 export function AccountLayout() {
   const [expired, setExpired] = useState(false);
@@ -23,14 +24,16 @@ export function AccountLayout() {
         replace
       />
     );
-  return <Workspace />;
+  return <Workspace key={location.pathname} />;
 }
 
 function Workspace() {
-  const { data: user, error, retry } = useLoad<User>('/auth/me');
+  const { data: user, error, retry } = useLoad<User>('/api/session');
+  const { forms, discardAll } = useNavigationGuard();
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
   async function logout() {
+    if (!discardAll()) return;
     setLeaving(true);
     try {
       await api('/auth/logout', 'POST');
@@ -115,7 +118,9 @@ function Workspace() {
             <Link to="/proposals">К заявкам</Link>
           </div>
         ) : (
-          <Outlet />
+          <DirtyForms.Provider value={forms}>
+            <Outlet />
+          </DirtyForms.Provider>
         )}
       </main>
     </Session.Provider>

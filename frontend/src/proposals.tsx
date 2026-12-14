@@ -11,10 +11,10 @@ import {
   Send,
   User,
 } from 'lucide-react';
-import { api, can, dateTime, useUser, type Round } from './api';
+import { api, ApiError, can, dateTime, useUser, type Round } from './api';
 import { Failure, Loading, Status } from './ui';
-import { Discussion, ProposalText, RevisionDiff, Versions } from './proposal-content';
-import { DecisionActions, Decisions, Delivery } from './proposal-decisions';
+import { Discussion, ProposalText, RevisionDiff, StaleComparison, Versions } from './proposal-content';
+import { AcceptanceConflict, DecisionActions, Decisions, Delivery } from './proposal-decisions';
 import { ProposalEditor } from './proposal-editor';
 import {
   BackLink,
@@ -25,6 +25,7 @@ import {
   type ActionProps,
   type Command,
   type Proposal,
+  type Version,
 } from './proposal-model';
 import { Assignments, ReviewerActions, Reviews } from './proposal-reviews';
 import './proposal.css';
@@ -121,6 +122,7 @@ function SpeakerActions({ proposal, busy, run, onEdit }: ActionProps & { onEdit:
     accepted: expired
       ? 'Срок подтверждения истёк.'
       : 'Доклад принят. Подтвердите участие, чтобы он вошёл в программу.',
+    acceptance_replaced: 'Комитет выбрал другой ваш доклад для этого выпуска. Это решение сохранено в истории.',
     confirmed: 'Участие подтверждено. Если планы изменятся, сообщите об отказе.',
     not_confirmed: 'Срок подтверждения прошёл. Место в программе освобождено.',
     rejected: 'Доклад не вошёл в программу этого выпуска.',
@@ -132,7 +134,9 @@ function SpeakerActions({ proposal, busy, run, onEdit }: ActionProps & { onEdit:
   return (
     <section className="panel proposal-section">
       <h2>{accepted || confirmed ? 'Участие в программе' : 'Статус заявки'}</h2>
-      <p>{locked ? 'Изменения временно недоступны. Результат появится в кабинете.' : hints[status]}</p>
+      {proposal.acceptance_conflict ? (
+        <p className="proposal-warning">Для этого выпуска принято несколько ваших докладов. Программный комитет уточняет, какой из них оставить. Подтверждение временно недоступно.</p>
+      ) : <p>{locked ? 'Изменения временно недоступны. Результат появится в кабинете.' : hints[status]}</p>}
       {draft && open && missing.length > 0 && (
         <p className="proposal-caption">
           Осталось заполнить {missing.map((key) => fields[key].toLowerCase()).join(', ')}.
@@ -160,6 +164,7 @@ function SpeakerActions({ proposal, busy, run, onEdit }: ActionProps & { onEdit:
           onClick={() =>
             run({
               path: `${path}/submit`,
+              body: {version: proposal.version},
               success: 'Заявка подана.',
             })
           }
@@ -183,7 +188,7 @@ function SpeakerActions({ proposal, busy, run, onEdit }: ActionProps & { onEdit:
           onConfirm={() => run({ path: `${path}/withdraw`, success: 'Заявка отозвана.' })}
         />
       )}
-      {accepted && allowed('participation.confirm') && (
+      {accepted && !proposal.acceptance_conflict && allowed('participation.confirm') && (
         <button
           className="btn primary"
           disabled={busy}
@@ -238,6 +243,7 @@ function ProposalPage({ path }: { path: string }) {
   const [left, setLeft] = useState(false);
   const [notice, setNotice] = useState<string>(location.state?.notice || '');
   const [error, setError] = useState<string>(location.state?.error || '');
+  const [stale, setStale] = useState<Version>();
   const busy = loading || pending;
 
   useEffect(() => {
@@ -268,6 +274,7 @@ function ProposalPage({ path }: { path: string }) {
     setPending(true);
     setNotice('');
     setError('');
+    setStale(undefined);
     try {
       await api(path, method, body);
       if (leave) setLeft(true);
@@ -275,7 +282,12 @@ function ProposalPage({ path }: { path: string }) {
       setNotice(success);
       return true;
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Не удалось выполнить действие.');
+      if (proposal && path.endsWith('/submit') && reason instanceof ApiError && reason.status === 409) {
+        setStale(proposal.current_version);
+        setError('Заявка не подана из этой вкладки. Проверьте актуальные данные перед повторной подачей.');
+        await refresh();
+        window.scrollTo(0, 0);
+      } else setError(reason instanceof Error ? reason.message : 'Не удалось выполнить действие.');
       return false;
     } finally {
       setPending(false);
@@ -318,8 +330,9 @@ function ProposalPage({ path }: { path: string }) {
   const assigned =
     reviewer ||
     (coordinator && proposal.assignments?.some((a) => a.reviewer_id === user.id && a.status === 'assigned'));
-  const reviewing =
-    assigned && status === 'in_review' && allowed('review.assignment.view') && allowed('review.submit');
+  const mayRecuse =
+    assigned && ['in_review', 'revision_pending'].includes(status) && allowed('review.assignment.view') && allowed('review.submit');
+  const reviewing = mayRecuse && status === 'in_review';
   const props: ActionProps = { proposal, busy, run };
 
   if (editing && speaker && allowed('proposal.edit'))
@@ -334,6 +347,7 @@ function ProposalPage({ path }: { path: string }) {
         onSaved={(_id, result, failure) => {
           setNotice(result);
           setError(failure || '');
+          setStale(undefined);
           setEditing(false);
           void refresh();
           window.scrollTo(0, 0);
@@ -351,6 +365,7 @@ function ProposalPage({ path }: { path: string }) {
           onClick={() => {
             setNotice('');
             setError('');
+            setStale(undefined);
             void refresh();
           }}
         >
@@ -372,9 +387,9 @@ function ProposalPage({ path }: { path: string }) {
           <span>Версия {version}</span>
           <span>Обновлено {dateTime(proposal.updated_at)}</span>
         </div>
-        {(reviewing || (coordinator && status === 'revision_pending' && allowed('decision.manage'))) && (
+        {(mayRecuse || (coordinator && status === 'revision_pending' && allowed('decision.manage'))) && (
           <a className="proposal-shortcut" href="#proposal-actions">
-            {reviewing ? 'К рецензии' : 'К согласованию'}
+            {reviewing ? 'К рецензии' : coordinator ? 'К согласованию' : 'К самоотводу'}
             <ArrowDown size={16} />
           </a>
         )}
@@ -390,12 +405,17 @@ function ProposalPage({ path }: { path: string }) {
             onClick={() => {
               setError('');
               setNotice('');
+              setStale(undefined);
             }}
           >
             ×
           </button>
         </div>
       )}
+      {stale && speaker && <section className="panel proposal-section">
+        <h2>Проверка перед подачей</h2>
+        <StaleComparison latest={proposal} local={stale}/>
+      </section>}
       <div className="proposal-grid">
         <div className={`stack proposal-main${reviewing ? ' proposal-reviewing' : ''}`}>
           {(speaker || coordinator) && <Decisions {...props} />}
@@ -415,8 +435,8 @@ function ProposalPage({ path }: { path: string }) {
               }}
             />
           )}
-          {reviewing && <ReviewerActions {...props} key={version} />}
-          {reviewer && !reviewing && (
+          {mayRecuse && <ReviewerActions {...props} key={version} />}
+          {reviewer && !mayRecuse && (
             <section className="panel proposal-section">
               <h2>Рецензирование</h2>
               <p>
@@ -430,9 +450,10 @@ function ProposalPage({ path }: { path: string }) {
           )}
           {coordinator && (
             <>
+              {proposal.acceptance_conflict && <AcceptanceConflict {...props} />}
               {['submitted', 'in_review'].includes(status) && <Assignments {...props} />}
               <DecisionActions {...props} key={`${status}-${version}`} />
-              <Delivery proposal={proposal} />
+              {!proposal.acceptance_conflict && <Delivery proposal={proposal} />}
             </>
           )}
         </aside>

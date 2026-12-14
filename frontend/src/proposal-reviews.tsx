@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, Check, ClipboardCheck, Send, UserPlus, Users } from 'lucide-react';
 import { api, can, dateTime, useUser } from './api';
+import { useUnsavedChanges } from './navigation';
 import { ConfirmAction, type ActionProps, type Proposal, type Review } from './proposal-model';
 
 type Reviewer = { id: string; display_name: string };
@@ -170,10 +171,12 @@ export function ReviewerActions({ proposal, busy, run }: ActionProps) {
   const [text, setText] = useState(previous?.justification ?? '');
   const [recusing, setRecusing] = useState(false);
   const [reason, setReason] = useState('');
+  const paused = proposal.status === 'revision_pending';
+  const edited = text.trim() !== (previous?.justification ?? '') ||
+    round.criteria.some((key) => scores[key] !== undefined && previous?.scores[key] !== scores[key]);
+  useUnsavedChanges(edited || !!reason);
   const changed =
-    previous?.counted === false ||
-    text.trim() !== previous?.justification ||
-    round.criteria.some((key) => previous?.scores[key] !== scores[key]);
+    previous?.counted === false || edited;
   const complete = round.criteria.every((key) => [1, 2, 3, 4, 5].includes(scores[key])) && !!text.trim();
 
   return (
@@ -182,7 +185,9 @@ export function ReviewerActions({ proposal, busy, run }: ActionProps) {
         <ClipboardCheck size={20} />
         Моя рецензия
       </h2>
-      {previous?.counted === false ? (
+      {paused ? (
+        <p>Оценка приостановлена до согласования правок. При конфликте интересов можно заявить самоотвод.</p>
+      ) : previous?.counted === false ? (
         <div className="proposal-warning" role="status">
           <strong>Рецензия не засчитана</strong>
           <p>Проверьте оценки по каждому критерию и обоснование. Затем нажмите «Обновить рецензию».</p>
@@ -193,7 +198,7 @@ export function ReviewerActions({ proposal, busy, run }: ActionProps) {
           Рецензия отправлена. До решения комитета её можно изменить.
         </div>
       )}
-      {!recusing && (
+      {!paused && !recusing && (
         <form
           className="proposal-section"
           onSubmit={(event) => {
@@ -295,6 +300,11 @@ export function ReviewerActions({ proposal, busy, run }: ActionProps) {
 }
 
 function ReviewItem({ proposal, review }: { proposal: Proposal; review: Review }) {
+  const used = proposal.decisions?.some((decision) =>
+    decision.counted_reviews?.some((saved) =>
+      saved.version === review.version && saved.reviewer_id === review.reviewer_id && saved.created_at === review.created_at,
+    ),
+  );
   return (
     <article className="proposal-entry">
       <div className="proposal-between">
@@ -303,8 +313,8 @@ function ReviewItem({ proposal, review }: { proposal: Proposal; review: Review }
           Версия {review.version} · {dateTime(review.created_at)}
         </span>
       </div>
-      {review.counted === false && (
-        <span className="proposal-caption">Не учитывается в текущем решении</span>
+      {used ? <span className="proposal-line proposal-success"><Check size={16}/>Учтена при принятии решения</span> : review.counted === false && (
+        <span className="proposal-caption">Не входит в текущий подсчёт</span>
       )}
       <div className="proposal-tags">
         {Object.entries(review.scores).map(([key, value]) => (
