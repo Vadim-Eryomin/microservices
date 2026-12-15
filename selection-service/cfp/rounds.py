@@ -38,7 +38,7 @@ class Rounds(Workflow):
         criteria = [c.strip() for c in criteria]
         if len(set(criteria)) != len(criteria):
             raise DomainError(400, "Критерии оценки не должны повторяться")
-        if type(min_reviews) is not int or min_reviews < 1:
+        if type(min_reviews) is not int or not 1 <= min_reviews <= 2**31 - 1:
             raise DomainError(
                 400, "Минимальное число рецензий должно быть положительным"
             )

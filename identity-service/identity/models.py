@@ -17,7 +17,7 @@ class RegisterIn(RequestBody):
     @field_validator("display_name")
     @classmethod
     def clean_name(cls, name: str) -> str:
-        if not name.strip():
+        if not name.strip() or "\x00" in name:
             raise ValueError("Введите имя")
         return name.strip()
 
@@ -37,7 +37,11 @@ class GroupIn(RequestBody):
     @field_validator("edition_id")
     @classmethod
     def clean_edition(cls, value: str) -> str:
-        if not value.strip() or ("*" in value and value.strip() != "*"):
+        if (
+            not value.strip()
+            or "\x00" in value
+            or ("*" in value and value.strip() != "*")
+        ):
             raise ValueError("Укажите выпуск")
         return value.strip()
 
@@ -59,7 +63,11 @@ class Edition(RequestBody):
     @field_validator("edition_id")
     @classmethod
     def clean_edition(cls, value: str) -> str:
-        if not value.strip() or ("*" in value and value.strip() != "*"):
+        if (
+            not value.strip()
+            or "\x00" in value
+            or ("*" in value and value.strip() != "*")
+        ):
             raise ValueError("Укажите выпуск")
         return value.strip()
 

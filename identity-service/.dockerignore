@@ -3,3 +3,8 @@ __pycache__
 .venv
 data
 .env
+.env.*
+.mypy_cache
+.ruff_cache
+.pytest_cache
+*.sqlite*

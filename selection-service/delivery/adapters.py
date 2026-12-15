@@ -7,7 +7,8 @@ import os
 import psycopg
 from psycopg import sql
 
-from cfp import Row, connect, now
+from cfp import Row, now
+from cfp.db import PostgresSession
 
 from .contracts import CONFIRMED, DECLINED, RELEASED, Event
 
@@ -56,26 +57,21 @@ def mail_message(decision: Row) -> dict[str, str]:
     }
 
 
-class DemoProviders:
+def _configure_provider(db: psycopg.Connection[Row]) -> None:
+    schema = init_provider_schema(db)
+    db.execute(sql.SQL("SET search_path TO {}").format(schema))
+
+
+class DemoProviders(PostgresSession):
     """The provider commit is independent of the CFP transaction."""
 
     def __init__(self, dsn: str) -> None:
-        self.db = connect(dsn)
-        try:
-            with self.db.transaction():
-                schema = init_provider_schema(self.db)
-                self.db.execute(sql.SQL("SET search_path TO {}").format(schema))
-        except BaseException:
-            self.db.close()
-            raise
-
-    def close(self) -> None:
-        self.db.close()
+        super().__init__(dsn, _configure_provider)
 
     def consume(self, consumer: str, event: Event) -> bool:
         payload = event["payload"]
         kind = event["kind"]
-        with self.db.transaction():
+        with self._transaction():
             inserted = self.db.execute(
                 """
                 INSERT INTO processed_events VALUES(%s,%s,%s,%s,%s)
@@ -96,7 +92,7 @@ class DemoProviders:
 
     def restore_confirmed(self, event: Event) -> None:
         """Import an acknowledged confirmation from the pre-adapter demo."""
-        with self.db.transaction():
+        with self._transaction():
             for name in ("program", "crm"):
                 inserted = self.db.execute(
                     """INSERT INTO processed_events VALUES(%s,%s,%s,%s,%s) ON CONFLICT(consumer,event_id) DO NOTHING""",
@@ -166,7 +162,7 @@ class DemoProviders:
     def send_mail(self, decision: Row) -> str:
         """Simulated mailbox addressed by Identity subject, idempotent by decision_id."""
         message = {**mail_message(decision), "sent_at": now()}
-        with self.db.transaction():
+        with self._transaction():
             inserted = self.db.execute(
                 """
                 INSERT INTO sent_messages VALUES(

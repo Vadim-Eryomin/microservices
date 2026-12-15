@@ -1,9 +1,11 @@
 """PostgreSQL projections. The selected role is always intersected with grants."""
 
 import json
+
 from psycopg import sql
 
 from cfp import CFP, Principal, Row
+
 from .access import Data
 
 BASE = """
@@ -60,8 +62,10 @@ def can_manage(user: Principal, edition: str) -> bool:
     return user.has("round.manage", edition) or user.has("proposal.manage", edition)
 
 
-def read(service: CFP, user: Principal, permissions: list[tuple[str,str]], role:str|None) -> list[Data]:
-    candidates:dict[str,Data] = {}
+def read(
+    service: CFP, user: Principal, permissions: list[tuple[str, str]], role: str | None
+) -> list[Data]:
+    candidates: dict[str, Data] = {}
     views = [
         (
             "speaker",
@@ -87,16 +91,17 @@ def read(service: CFP, user: Principal, permissions: list[tuple[str,str]], role:
             if role and role != kind:
                 continue
             editions = [
-                edition
-                for permission, edition in permissions
-                if permission == action
+                edition for permission, edition in permissions if permission == action
             ]
             if not editions:
                 continue
             if "*" not in editions:
                 condition += " AND p.edition_id=ANY(auth.editions)"
             for row in service.s.all(
-                sql.SQL("SELECT p.* FROM {} p CROSS JOIN (SELECT %s::text AS actor,%s::text[] AS editions) auth ").format(sql.Identifier(view)) + sql.SQL(condition),
+                sql.SQL(
+                    "SELECT p.* FROM {} p CROSS JOIN (SELECT %s::text AS actor,%s::text[] AS editions) auth "
+                ).format(sql.Identifier(view))
+                + sql.SQL(condition),
                 (str(user), editions),
             ):
                 item = dict(row)

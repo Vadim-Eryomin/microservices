@@ -1,17 +1,64 @@
 name: agents
 
+x-postgres: &pg
+  image: postgres:17-alpine
+  # The application connects as the database owner. The postgres password never leaves the container.
+  entrypoint: ["/bin/sh", "-ec"]
+  command:
+    - |
+      export POSTGRES_PASSWORD="$$(head -c 48 /dev/urandom | base64)"
+      exec docker-entrypoint.sh postgres
+  restart: unless-stopped
+  stop_grace_period: 35s
+  healthcheck:
+    test: ["CMD-SHELL", "PGPASSWORD=\"$$APP_PASSWORD\" psql -h $$HOSTNAME -U section -d section -c 'SELECT 1' >/dev/null"]
+    interval: 5s
+    timeout: 4s
+    retries: 15
+
 services:
+  auth-db:
+    <<: *pg
+    environment:
+      APP_PASSWORD: ${AUTH_DB_PASSWORD:?Run scripts/init-env.py --add-postgres}
+    volumes:
+      - auth-db:/var/lib/postgresql/data
+      - ./scripts/pg-init.sql:/docker-entrypoint-initdb.d/create-app.sql:ro
+    networks: [accounts]
+
+  cfp-db-0:
+    <<: *pg
+    environment:
+      APP_PASSWORD: ${CFP_0_DB_PASSWORD:?Run scripts/init-env.py --add-postgres}
+    volumes:
+      - cfp-db-0:/var/lib/postgresql/data
+      - ./scripts/pg-init.sql:/docker-entrypoint-initdb.d/create-app.sql:ro
+    networks: [selection]
+
+  cfp-db-1:
+    <<: *pg
+    environment:
+      APP_PASSWORD: ${CFP_1_DB_PASSWORD:?Run scripts/init-env.py --add-postgres}
+    volumes:
+      - cfp-db-1:/var/lib/postgresql/data
+      - ./scripts/pg-init.sql:/docker-entrypoint-initdb.d/create-app.sql:ro
+    networks: [selection]
+
   identity:
     build: ./identity-service
     environment:
-      AUTH_DATABASE_PATH: /data/identity.sqlite3
+      AUTH_DATABASE_URL: postgresql://section:${AUTH_DB_PASSWORD}@auth-db/section
+      AUTH_EPOCH_PATH: /run/identity-epoch/current
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in microservices/.env}
       BOOTSTRAP_ADMIN_TOKEN: ${BOOTSTRAP_ADMIN_TOKEN:?Set BOOTSTRAP_ADMIN_TOKEN in microservices/.env}
       ACCESS_TOKEN_MINUTES: ${ACCESS_TOKEN_MINUTES:-30}
     volumes:
-      - identity-data:/data
+      - auth-epoch:/run/identity-epoch
+    depends_on:
+      auth-db:
+        condition: service_healthy
     restart: unless-stopped
-    networks: [api]
+    networks: [api, accounts]
     security_opt: ["no-new-privileges:true"]
 
   redis:
@@ -62,6 +109,7 @@ services:
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
       KAFKA_CLUSTERS_0_READONLY: "true"
       DYNAMIC_CONFIG_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: "-Xmx384m"
     ports:
       - "127.0.0.1:${KAFKA_UI_PORT:-8080}:8080"
     depends_on:
@@ -73,8 +121,10 @@ services:
   cfp:
     build: ./selection-service
     environment:
-      DATABASE_PATH: /data/cfp.sqlite3
-      SHARD_1_PATH: /data/cfp-1.sqlite3
+      DATABASE_URL: postgresql://section:${CFP_0_DB_PASSWORD}@cfp-db-0/section
+      SHARD_1_URL: postgresql://section:${CFP_1_DB_PASSWORD}@cfp-db-1/section
+      AUTH_CACHE_SECONDS: ${AUTH_CACHE_SECONDS:-30}
+      AUTH_EPOCH_PATH: /run/identity-epoch/current
       CONFIRMATION_DAYS: ${CONFIRMATION_DAYS:-}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in microservices/.env}
       IDENTITY_URL: http://identity:8001
@@ -92,15 +142,17 @@ services:
       DEMO_PROGRAM_FAIL: ${DEMO_PROGRAM_FAIL:-0}
       DEMO_CRM_FAIL: ${DEMO_CRM_FAIL:-0}
     volumes:
-      - cfp-data:/data
+      - auth-epoch:/run/identity-epoch:ro
     depends_on:
-      identity:
+      cfp-db-0:
+        condition: service_healthy
+      cfp-db-1:
         condition: service_healthy
       redis:
         condition: service_started
       kafka:
         condition: service_started
-    networks: [api, cache, events]
+    networks: [api, cache, events, selection]
     restart: unless-stopped
     stop_grace_period: 35s
     security_opt: ["no-new-privileges:true"]
@@ -125,13 +177,17 @@ services:
       retries: 3
 
 volumes:
-  cfp-data:
-    name: agents_cfp-data
-  identity-data:
-    name: agents_identity-data
+  auth-db:
+  cfp-db-0:
+  cfp-db-1:
+  auth-epoch:
   kafka-data:
 
 networks:
+  accounts:
+    internal: true
+  selection:
+    internal: true
   api:
   cache:
     internal: true

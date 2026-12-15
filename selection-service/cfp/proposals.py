@@ -157,7 +157,7 @@ class Proposals(ProposalViews):
             raise DomainError(400, "Автор не должен повторяться")
         duration = data["duration_minutes"]
         if duration is not None and (
-            type(duration) is not int or duration < 1 or duration > 2**63 - 1
+            type(duration) is not int or duration < 1 or duration > 2**31 - 1
         ):
             raise DomainError(
                 400, "Длительность должна быть целым положительным числом минут"

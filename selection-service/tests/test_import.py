@@ -1,7 +1,10 @@
 """Old SQLite fixtures are upgraded offline before use with the PostgreSQL domain."""
 
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from collections.abc import Callable, Iterator
@@ -12,7 +15,11 @@ from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
 
+import psycopg
+
 from cfp import CFP, DomainError, Store
+from delivery import Delivery
+from delivery.adapters import DemoProviders
 from domain_schema import legacy
 from domain_schema.legacy import BASELINE
 from import_sqlite import import_database
@@ -487,3 +494,291 @@ class ImportTests(unittest.TestCase):
                 )
             finally:
                 migrated.db.close()
+
+    def duplicate_fixture(self, status: str = "accepted") -> Path:
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        path = Path(root) / "legacy.sqlite3"
+        t = self.deadline.isoformat()
+        with closing(sqlite3.connect(path)) as old, old:
+            old.executescript(BASELINE)
+            old.execute(
+                """INSERT INTO rounds VALUES('r','edition-1',?,'["one"]',1,'closed',?)""",
+                (t, t),
+            )
+            for pid in ("p1", "p2"):
+                old.execute(
+                    "INSERT INTO proposals VALUES(?,'r','speaker',?,1,NULL,?,?)",
+                    (pid, status if pid == "p1" else "accepted", t, t),
+                )
+                authors = ["speaker", "coauthor"] if pid == "p1" else ["speaker"]
+                old.execute(
+                    """INSERT INTO versions VALUES(?,1,?,'abstract','text','note',?,?)""",
+                    (pid, pid, json.dumps(authors), t),
+                )
+                old.execute(
+                    "INSERT INTO decisions VALUES(?,?,1,'accepted','yes',?)",
+                    ("d" + pid, pid, t),
+                )
+        return path
+
+    def test_imported_acceptances_require_one_committee_choice_before_delivery(
+        self,
+    ) -> None:
+        path = self.duplicate_fixture()
+        dsn = self.import_snapshot(str(path))
+        store = Store(dsn)
+        app = CFP(store)
+        with (
+            closing(store.db),
+            patch.dict(
+                os.environ,
+                APP_ENV="development",
+                DEMO_CRM_FAIL="0",
+                DEMO_PROGRAM_FAIL="0",
+                DEMO_EMAIL_FAIL="0",
+                KAFKA_BOOTSTRAP_SERVERS="",
+            ),
+            closing(Delivery([app])) as worker,
+        ):
+            app.set_confirmation_days(self.coord, "r", 3)
+            for pid in ("p1", "p2"):
+                self.fails(409, app.confirm, self.speaker, pid)
+                view = app.detail(pid, self.speaker, "speaker")
+                self.assertTrue(view["acceptance_conflict"])
+                self.assertNotIn("acceptance_candidates", view)
+                self.assertNotIn("counted_reviews", view["decisions"][0])
+            self.assertIsNone(
+                store.get(
+                    "SELECT 1 FROM outbox WHERE kind='speaker.participation_confirmed'"
+                )
+            )
+            self.assertEqual(1, store.one("SELECT count(*) FROM accepted_slots")[0])
+            restricted = principal("coauthor", *COORDINATOR)
+            self.fails(403, app.resolve_acceptance, restricted, "p2")
+            self.fails(403, app.resolve_acceptance, self.speaker, "p2")
+            self.fails(
+                403,
+                app.resolve_acceptance,
+                principal("observer", "decision.manage"),
+                "p2",
+            )
+            self.assertNotIn(
+                "acceptance_candidates", app.detail("p2", restricted, "coordinator")
+            )
+            coordinator = app.detail("p2", self.coord, "coordinator")
+            self.assertIsNone(coordinator["decisions"][0]["counted_reviews"])
+            self.assertEqual(
+                ["p1", "p2"], [p["id"] for p in coordinator["acceptance_candidates"]]
+            )
+            self.assertEqual(
+                1, app.resolve_acceptance(self.coord, "p2")["replaced_count"]
+            )
+            self.fails(409, app.resolve_acceptance, self.coord, "p2")
+            self.fails(409, app.confirm, self.speaker, "p1")
+            self.assertEqual("acceptance_replaced", app.proposal("p1")["status"])
+            self.assertEqual("confirmed", app.confirm(self.speaker, "p2")["status"])
+            worker.run_once()
+            providers = worker.providers[store]
+            assert isinstance(providers, DemoProviders)
+            for table in ("program_talks", "crm_participations"):
+                rows = providers.db.execute(
+                    f"SELECT proposal_id FROM {table} WHERE status='confirmed'"
+                )
+                self.assertEqual(["p2"], [r["proposal_id"] for r in rows])
+            self.assertEqual("completed", app.saga("p2")["state"])
+        reopened = Store(dsn)
+        with closing(reopened.db):
+            self.assertEqual(2, reopened.one("SELECT count(*) FROM decisions")[0])
+            selection = reopened.one("SELECT * FROM acceptance_resolutions")
+            self.assertEqual(
+                ("p1", "p2", "coord"),
+                (
+                    selection["replaced_id"],
+                    selection["retained_id"],
+                    selection["actor"],
+                ),
+            )
+            self.assertEqual(
+                "p2", reopened.one("SELECT proposal_id FROM accepted_slots")[0]
+            )
+
+    def test_resolution_protects_confirmed_talk_and_reassigns_released_reservation(
+        self,
+    ) -> None:
+        dsn = self.import_snapshot(str(self.duplicate_fixture(status="confirmed")))
+        store = Store(dsn)
+        with closing(store.db):
+            app = CFP(store)
+            self.fails(409, app.resolve_acceptance, self.coord, "p2")
+            self.fails(409, app.confirm, self.speaker, "p2")
+            app.decline(self.speaker, "p1")
+            self.fails(409, app.resolve_acceptance, self.coord, "p2")
+            self.fails(409, app.confirm, self.speaker, "p2")
+            app.integration_completed(
+                "speaker.declined_after_confirmation", {"proposal_id": "p1"}
+            )
+            self.assertEqual(
+                "p2", store.one("SELECT proposal_id FROM accepted_slots")[0]
+            )
+            self.assertEqual("confirmed", app.confirm(self.speaker, "p2")["status"])
+
+    def test_approved_withdrawn_snapshot_keeps_access_only_with_exact_event(
+        self,
+    ) -> None:
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        path = Path(root) / "withdrawn.sqlite3"
+        t = self.deadline.isoformat()
+        with closing(sqlite3.connect(path)) as old, old:
+            old.executescript(BASELINE)
+            old.execute(
+                """INSERT INTO rounds VALUES('r','edition-1',?,'["one"]',1,'closed',?)""",
+                (t, t),
+            )
+            for pid, approved in (("visible", 2), ("unverified", "2")):
+                old.execute(
+                    "INSERT INTO proposals VALUES(?,'r','speaker','withdrawn',2,NULL,?,?)",
+                    (pid, t, t),
+                )
+                for n in (1, 2):
+                    old.execute(
+                        """INSERT INTO versions VALUES(?,?,'t','a','text','note','["speaker"]',?)""",
+                        (pid, n, t),
+                    )
+                old.execute(
+                    "INSERT INTO decisions VALUES(?,?,1,'revision_requested','fix',?)",
+                    ("d" + pid, pid, t),
+                )
+                for kind, version in (
+                    ("talk.submitted", 1),
+                    ("talk.revision_approved", approved),
+                ):
+                    old.execute(
+                        """INSERT INTO outbox(id,kind,payload,created_at,delivered_at)
+                           VALUES(?,?,?,?,?)""",
+                        (
+                            pid + kind,
+                            kind,
+                            json.dumps({"proposal_id": pid, "version": version}),
+                            t,
+                            t,
+                        ),
+                    )
+        dsn = self.import_snapshot(str(path))
+        for _ in range(2):
+            store = Store(dsn)
+            with closing(store.db):
+                app = CFP(store)
+                view = app.detail("visible", self.coord, "coordinator")
+                self.assertEqual([1, 2], [v["version"] for v in view["versions"]])
+                self.assertEqual(
+                    1,
+                    sum(
+                        s["step"] == "talk.revision_approved"
+                        for s in view["saga"]["steps"]
+                    ),
+                )
+                self.fails(403, app.detail, "unverified", self.coord, "coordinator")
+
+    def test_cli_preserves_source_and_refuses_nonempty_destination(self) -> None:
+        path = self.duplicate_fixture()
+        before = path.read_bytes()
+        dsn = test_dsn()
+        script = Path(__file__).resolve().parents[1] / "import_sqlite.py"
+        for code in (0, 1):
+            result = subprocess.run(
+                [sys.executable, str(script), str(path), "--shard", "1"],
+                env={**os.environ, "SHARD_1_URL": dsn},
+                text=True,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(code, result.returncode, result.stderr)
+            self.assertNotIn(dsn, result.stdout + result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual(before, path.read_bytes())
+        store = Store(dsn)
+        with closing(store.db):
+            self.assertEqual(2, store.one("SELECT count(*) FROM proposals")[0])
+
+    def test_invalid_reference_rolls_back_entire_destination_before_retry(self) -> None:
+        path = self.duplicate_fixture()
+        with closing(sqlite3.connect(path)) as source, source:
+            source.execute(
+                "INSERT INTO notifications VALUES('missing','failed',2,'error',NULL)"
+            )
+        dsn = test_dsn()
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            import_database(path, dsn)
+        store = Store(dsn)
+        with closing(store.db):
+            self.assertIsNone(store.get("SELECT 1 FROM rounds"))
+            self.assertIsNone(store.get("SELECT 1 FROM proposals"))
+        with closing(sqlite3.connect(path)) as source, source:
+            source.execute("UPDATE notifications SET decision_id='dp1'")
+        import_database(path, dsn)
+        store = Store(dsn)
+        with closing(store.db):
+            self.assertEqual(2, store.one("SELECT attempts FROM notifications")[0])
+            view = CFP(store).detail("p1", self.coord, "coordinator")
+            self.assertNotEqual("error", view["notifications"][0]["last_error"])
+
+    def test_adapter_and_queue_snapshots_import_in_same_transaction(self) -> None:
+        path = self.duplicate_fixture()
+        t = self.deadline.isoformat()
+        with previous_release(str(path)) as source:
+            eid = source.emit("talk.submitted", {"proposal_id": "p1", "version": 1})
+            source.db.execute(
+                "CREATE TABLE delivery_sources(id TEXT PRIMARY KEY,kind TEXT,payload TEXT,created_at TEXT)"
+            )
+            source.db.execute(
+                "INSERT INTO delivery_sources VALUES(?,'talk.submitted','original',?)",
+                (eid, t),
+            )
+            source.db.execute(
+                "CREATE TABLE delivery_inbox(event_id TEXT,consumer TEXT,received_at TEXT,completed_at TEXT)"
+            )
+            source.db.execute(
+                "INSERT INTO delivery_inbox VALUES(?,'program',?,?)", (eid, t, t)
+            )
+            source.db.execute(
+                "CREATE TABLE dead_letters(failure_id TEXT PRIMARY KEY,message TEXT,attempts INTEGER,next_attempt_at TEXT,published_at TEXT)"
+            )
+            source.db.execute(
+                "INSERT INTO dead_letters VALUES('dlq','payload',3,NULL,NULL)"
+            )
+        adapters = Path(str(path) + ".adapters.sqlite3")
+        with closing(sqlite3.connect(adapters)) as old, old:
+            old.executescript("""
+                CREATE TABLE sent_messages(decision_id,proposal_id,recipient_id,subject,body,sent_at);
+                CREATE TABLE processed_events(consumer,event_id,proposal_id,kind,processed_at);
+                CREATE TABLE program_talks(proposal_id,edition_id,speaker_id,status,title,public_description,format,duration_minutes,language);
+                INSERT INTO sent_messages VALUES('dp1','p1','speaker','subject','text','sent');
+            """)
+        dsn = test_dsn()
+        with self.assertRaises(sqlite3.OperationalError):
+            import_database(path, dsn)
+        store = Store(dsn)
+        with closing(store.db):
+            self.assertIsNone(store.get("SELECT 1 FROM rounds"))
+        with closing(sqlite3.connect(adapters)) as old, old:
+            old.execute(
+                "CREATE TABLE crm_participations(proposal_id,edition_id,speaker_id,status,slot_released)"
+            )
+        import_database(path, dsn)
+        store = Store(dsn)
+        with closing(store.db), closing(DemoProviders(dsn)) as providers:
+            self.assertEqual(
+                "original", store.one("SELECT payload FROM delivery_sources")[0]
+            )
+            self.assertEqual(t, store.one("SELECT completed_at FROM delivery_inbox")[0])
+            self.assertEqual(3, store.one("SELECT attempts FROM dead_letters")[0])
+            self.assertEqual(
+                ["dp1"],
+                [
+                    r[0]
+                    for r in providers.db.execute(
+                        "SELECT decision_id FROM sent_messages"
+                    )
+                ],
+            )

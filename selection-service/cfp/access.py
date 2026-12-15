@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from .db import Row, Store
 from .identity import DomainError, Principal
 
@@ -9,6 +11,18 @@ from .identity import DomainError, Principal
 class Access:
     def __init__(self, store: Store) -> None:
         self.s = store
+
+    @staticmethod
+    def _notification(row: Row) -> dict[str, Any]:
+        # An imported provider may have recorded a raw error containing PII.
+        public = {
+            k: row[k]
+            for k in ("decision_id", "status", "attempts", "sent_at", "next_attempt_at")
+        }
+        public["last_error"] = (
+            "Почтовый сервис недоступен" if row["last_error"] else None
+        )
+        return public
 
     @staticmethod
     def require_permission(actor: Principal, permission: str, edition_id: str) -> None:

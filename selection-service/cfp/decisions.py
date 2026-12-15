@@ -187,6 +187,6 @@ class Decisions(Reviews):
                           WHERE decision_id=%s AND status='failed'""",
             (did,),
         )
-        return dict(
+        return self._notification(
             self.s.one("SELECT * FROM notifications WHERE decision_id=%s", (did,))
         )

@@ -55,7 +55,8 @@ def _encode(data: Event) -> bytes:
 
 def _key(event: Event) -> bytes:
     payload = event["payload"]
-    return (payload.get("proposal_id") or payload["round_id"]).encode()
+    identifier: str = payload.get("proposal_id") or payload["round_id"]
+    return identifier.encode()
 
 
 def _old_review(kind: object, payload: object) -> bool:

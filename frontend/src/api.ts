@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useCallback, useRef, useContext, useEffect, useState } from 'react';
 
 export type User = {
   id: string;
@@ -54,7 +54,10 @@ export async function authenticate(path: string, body: unknown) {
 }
 
 export class ApiError extends Error {
-  constructor(public readonly status: number, message: string) {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
     super(message);
   }
 }
@@ -135,4 +138,34 @@ export function useAction() {
     }
   }
   return { busy, error, run };
+}
+
+export function useResource<T>(path: string) {
+  const [data, setData] = useState<T>();
+  const [failure, setFailure] = useState('');
+  const [loading, setLoading] = useState(true);
+  const request = useRef(0);
+  const refresh = useCallback(async () => {
+    const current = ++request.current;
+    setLoading(true);
+    setFailure('');
+    try {
+      const result = await api<T>(path);
+      if (request.current === current) setData(result);
+    } catch (reason) {
+      if (request.current === current) {
+        setData(undefined);
+        setFailure(reason instanceof Error ? reason.message : 'Не удалось получить данные.');
+      }
+    } finally {
+      if (request.current === current) setLoading(false);
+    }
+  }, [path]);
+  useEffect(() => {
+    void refresh();
+    return () => {
+      request.current++;
+    };
+  }, [refresh]);
+  return { data, failure, loading, refresh };
 }

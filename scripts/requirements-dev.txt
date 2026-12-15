@@ -1,0 +1,4 @@
+playwright==1.66.0
+ruff==0.17.7
+mypy==2.4.1
+types-jsonschema==4.26.0.20261006

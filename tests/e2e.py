@@ -1,4 +1,4 @@
-"""Full production bundle + live API journey, always with new temporary databases."""
+"""Production bundle and live APIs with fresh PostgreSQL schemas for each run."""
 
 import os
 import secrets
@@ -9,11 +9,13 @@ import tempfile
 import time
 from contextlib import ExitStack
 from datetime import datetime, timedelta
+from importlib import import_module
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
-from playwright.sync_api import expect, sync_playwright
+from audit_ui import after_close, click, two_tabs
+from playwright.sync_api import Browser, Page, expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 UI = Path(os.getenv("FRONTEND_DIR", ROOT / "frontend")).resolve()
@@ -22,16 +24,18 @@ PASSWORD = secrets.token_urlsafe(24)
 EDITION = "Инженерная конференция 2027"
 
 
-def port():
+def port() -> str:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return str(sock.getsockname()[1])
 
 
-def start(stack, cmd, cwd, env, url):
+def start(
+    stack: ExitStack, cmd: list[str], cwd: Path, env: dict[str, str], url: str
+) -> None:
     process = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.DEVNULL)
 
-    def stop():
+    def stop() -> None:
         if process.poll() is None:
             process.terminate()
             process.wait(20)
@@ -49,7 +53,9 @@ def start(stack, cmd, cwd, env, url):
     raise RuntimeError("Readiness timeout")
 
 
-def launch_nginx(stack, temp, auth, cfp, ui, env):
+def launch_nginx(
+    stack: ExitStack, temp: Path, auth: str, cfp: str, ui: str, env: dict[str, str]
+) -> str:
     """Keep production routing, access controls and CSP in the browser test."""
     host = "127.0.0.1:"
     docs = port()
@@ -76,11 +82,19 @@ def launch_nginx(stack, temp, auth, cfp, ui, env):
     start(stack, [*args, "-g", "daemon off;"], temp, env, url)
     with urlopen("http://" + host + docs + "/docs", timeout=5) as response:
         assert b"openapi.json" in response.read()
+    for path in ("/internal/metrics", "/health/ready"):
+        try:
+            with urlopen("http://" + host + docs + path, timeout=5):
+                raise AssertionError(f"Technical route exposed via docs: {path}")
+        except HTTPError as exc:
+            assert exc.code == 404
     return url
 
 
-def launch(stack):
+def launch(stack: ExitStack) -> str:
     temp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+    sys.path.insert(0, str(ROOT / "selection-service"))
+    test_dsn = import_module("tests.pg").test_dsn
     auth, cfp, ui = port(), port(), port()
     base = "http://127.0.0.1:"
     env = {
@@ -90,12 +104,15 @@ def launch(stack):
         "IDENTITY_URL": base + auth,
         "CFP_PROXY": base + cfp,
         "AUTH_PROXY": base + auth,
-        "AUTH_DATABASE_PATH": str(temp / "auth.sqlite3"),
-        "DATABASE_PATH": str(temp / "cfp.sqlite3"),
-        "SHARD_1_PATH": str(temp / "second.sqlite3"),
+        "AUTH_DATABASE_URL": test_dsn(),
+        "DATABASE_URL": test_dsn(),
+        "SHARD_1_URL": test_dsn(),
+        "AUTH_EPOCH_PATH": str(temp / "auth-epoch"),
         "APP_ENV": "development",
         "ACCESS_TOKEN_MINUTES": "30",
-        "KAFKA_BOOTSTRAP_SERVERS": "",
+        "KAFKA_BOOTSTRAP_SERVERS": os.environ.get(
+            "CFP_E2E_KAFKA_BOOTSTRAP_SERVERS", ""
+        ),
         "REDIS_URL": os.environ.get("CFP_TEST_REDIS_URL", ""),
         "CATALOG_URL": "",
         "CATALOG_FILE": str(ROOT / "selection-service" / "catalog.json"),
@@ -141,15 +158,11 @@ def launch(stack):
     return base + ui
 
 
-def click(page, name):
-    page.get_by_role("button", name=name, exact=True).click()
-
-
-def see(page, text):
+def see(page: Page, text: str) -> None:
     expect(page.get_by_text(text, exact=False).first).to_be_visible(timeout=9000)
 
 
-def signup(page, person, label):
+def signup(page: Page, person: str, label: str) -> None:
     page.locator("[name=display_name]").fill(label)
     page.locator("[name=email]").fill(person + "@example.org")
     page.locator("[name=password]").fill(PASSWORD)
@@ -158,7 +171,7 @@ def signup(page, person, label):
     click(page, "Создать аккаунт")
 
 
-def snapshot(page, name):
+def snapshot(page: Page, name: str) -> None:
     page.evaluate("document.fonts.ready")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), name
     if os.getenv("SCREENSHOTS"):
@@ -167,25 +180,31 @@ def snapshot(page, name):
         )
 
 
-def journey(browser, url):
-    errors = []
+def journey(browser: Browser, url: str) -> None:
+    errors: list[str] = []
 
-    def visit(path, width=1366):
+    def visit(path: str, width: int = 1366) -> Page:
         page = browser.new_page(
             locale="ru-RU", viewport={"width": width, "height": 864}
         )
         page.set_default_timeout(7000)
         page.on("pageerror", lambda error: errors.append(str(error)))
+        page.context.on(
+            "page",
+            lambda tab: tab.on("pageerror", lambda error: errors.append(str(error))),
+        )
         page.goto(url + path)
         return page
 
     admin = visit("/register")
+    for path in ("/api/internal/metrics", "/api/health/live", "/auth/health/ready"):
+        assert admin.request.get(url + path).status == 404
+    assert admin.request.post(url + "/auth/internal/names", data=[]).status == 404
+    assert admin.request.get(url + "/api/proposals").status == 401
     if os.getenv("CFP_TEST_NGINX"):
         for prefix in ("/api", "/auth"):
             assert admin.request.get(url + prefix + "/openapi.json").json()["paths"]
             assert admin.request.get(url + prefix + "/docs").ok
-        assert admin.request.post(url + "/auth/internal/names", data=[]).status == 404
-        assert admin.request.get(url + "/api/proposals").status == 401
         print(
             "PASSED: nginx, both docs, OpenAPI and internal route protection",
             flush=True,
@@ -290,7 +309,15 @@ def journey(browser, url):
     click(speaker, "Отправить")
     see(speaker, "Да, на Python")
     reviewer.goto(url + "/proposals")
-    reviewer.get_by_text(title).click()
+    notice = reviewer.locator(".assignments-notices summary")
+    expect(notice).to_contain_text("Новые назначения", timeout=60000)
+    notice.click()
+    snapshot(reviewer, "notices1366")
+    with reviewer.expect_response(
+        lambda r: "/reviewer-notifications/" in r.url and r.url.endswith("/read")
+    ) as read:
+        reviewer.get_by_role("button", name="Вас назначили рецензентом").click()
+    assert read.value.ok and read.value.json()["read_at"]
     see(reviewer, "Материал только для комитета")
     reviewer.get_by_role("radio", name="5").check(force=True)
     reviewer.get_by_label("Обоснование").fill("Разбор реального инцидента и примеры")
@@ -301,10 +328,13 @@ def journey(browser, url):
         "PASSED: assignment, confidential material, separate discussions and review",
         flush=True,
     )
+    extra = two_tabs(speaker, coord, reviewer)
     coord.reload()
     see(coord, "1 из 1")
     click(coord, "Закрыть приём")
     click(coord, "Закрыть приём")
+    see(coord, "Приём заявок закрыт.")
+    after_close(speaker, coord, reviewer, *extra)
     coord.get_by_label("Итог рассмотрения").select_option(value="accepted")
     coord.get_by_label("Комментарий спикеру").fill("Ждём вас на конференции")
     click(coord, "Принять решение")
@@ -324,12 +354,12 @@ def journey(browser, url):
     click(speaker, "Отказаться от участия")
     click(speaker, "Подтвердить отказ")
     see(speaker, "Отказ после подтверждения")
-    for _ in range(12):
+    for _ in range(60):
         coord.reload()
         see(coord, "Отказ после подтверждения")
         if "Организаторы уведомлены" in coord.locator("body").inner_text():
             break
-        time.sleep(0.45)
+        time.sleep(0.6)
     see(coord, "Организаторы уведомлены")
     snapshot(coord, "release1366")
     coord.get_by_role("button", name="Выйти", exact=True).click()
@@ -348,6 +378,7 @@ def journey(browser, url):
         snapshot(guest, "expired-" + path[1:])
     guest.goto(url + "/groups")
     guest.wait_for_url("**/login?**")
+    assert not errors, errors
     print("PASSED: expired session, public routes and protected redirect", flush=True)
 
 

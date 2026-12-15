@@ -1,18 +1,33 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useRef } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { useBeforeUnload, useBlocker } from 'react-router-dom';
 
 // Several independently editable forms can share the proposal page. React Router
 // supports a single blocker, so the workspace checks all dirty forms together.
 export const DirtyForms = createContext<Set<symbol> | null>(null);
 
+export function usePageChanges() {
+  const forms = useContext(DirtyForms);
+  return useMemo(
+    () => ({
+      hasChanges: () => Boolean(forms?.size),
+      confirmLeave: () => !forms?.size || confirmDiscard(),
+    }),
+    [forms],
+  );
+}
+
 function confirmDiscard() {
-  return window.confirm('Выйти без сохранения? Несохранённые изменения будут потеряны. Нажмите «Отмена», чтобы продолжить работу.');
+  return window.confirm(
+    'Выйти без сохранения? Несохранённые изменения будут потеряны. Нажмите «Отмена», чтобы продолжить работу.',
+  );
 }
 
 export function useNavigationGuard() {
   const forms = useRef(new Set<symbol>()).current;
-  const blocker = useBlocker(({ currentLocation, nextLocation }) =>
-    forms.size > 0 && (currentLocation.pathname !== nextLocation.pathname || currentLocation.search !== nextLocation.search)
+  const blocker = useBlocker(
+    ({ currentLocation, nextLocation }) =>
+      forms.size > 0 &&
+      (currentLocation.pathname !== nextLocation.pathname || currentLocation.search !== nextLocation.search),
   );
   useEffect(() => {
     if (blocker.state !== 'blocked') return;
@@ -38,7 +53,9 @@ export function useUnsavedChanges(dirty: boolean) {
   useLayoutEffect(() => {
     if (!dirty) return;
     forms?.add(id);
-    return () => { forms?.delete(id); };
+    return () => {
+      forms?.delete(id);
+    };
   }, [dirty, forms, id]);
   function saved() {
     forms?.delete(id);

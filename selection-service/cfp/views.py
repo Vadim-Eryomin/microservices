@@ -156,7 +156,7 @@ class ProposalViews(Reviews):
                 )
             ]
             out["notifications"] = [
-                dict(x)
+                self._notification(x)
                 for x in self.s.all(
                     """SELECT n.* FROM notifications n
                 JOIN decisions d ON d.id=n.decision_id WHERE d.proposal_id=%s ORDER BY d.created_at""",

@@ -1,4 +1,5 @@
 import json
+import os
 import unittest
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -8,7 +9,11 @@ from threading import Barrier
 from typing import Any
 from unittest.mock import patch
 
-from cfp import CFP, DomainError, Principal, Store
+import psycopg
+
+from cfp import CFP, DomainError, Principal, Store, connect
+from delivery import Delivery
+from delivery.adapters import DemoProviders
 from tests.pg import test_dsn
 
 
@@ -42,7 +47,7 @@ SCORES = {"relevance": 4, "quality": 5}
 class CFPTests(unittest.TestCase):
     def setUp(self) -> None:
         self.db = Store(test_dsn())
-        self.addCleanup(self.db.db.close)
+        self.addCleanup(self.db.close)
         self.app = CFP(self.db)
         self.coord = principal("coord", *COORDINATOR)
         self.speaker = principal("speaker", *SPEAKER)
@@ -76,7 +81,7 @@ class CFPTests(unittest.TestCase):
         self.pid = self.submitted()
 
     def submitted(self) -> str:
-        pid = self.app.create(self.speaker, self.rid, self.content)["id"]
+        pid: str = self.app.create(self.speaker, self.rid, self.content)["id"]
         self.app.submit(self.speaker, pid)
         return pid
 
@@ -110,7 +115,9 @@ class CFPTests(unittest.TestCase):
         return json.loads(row["payload"]) if row else None
 
     def events(self, kind: str) -> int:
-        return self.db.one("SELECT COUNT(*) n FROM outbox WHERE kind=%s", (kind,))["n"]
+        return int(
+            self.db.one("SELECT COUNT(*) n FROM outbox WHERE kind=%s", (kind,))["n"]
+        )
 
     def speaker_view(self) -> dict[str, Any]:
         return self.app.detail(self.pid, self.speaker, "speaker")
@@ -156,7 +163,7 @@ class CFPTests(unittest.TestCase):
             "language",
         ):
             self.fails(400, self.app.edit, self.speaker, self.pid, {field: "  "})
-        for duration in (None, 0, -1, 1.5, True):
+        for duration in (None, 0, -1, 1.5, True, 2**31):
             self.fails(
                 400,
                 self.app.edit,
@@ -819,6 +826,161 @@ class CFPTests(unittest.TestCase):
         finally:
             restored.db.close()
 
+    def test_disconnect_aborts_outer_command_and_recovers_on_the_next_command(
+        self,
+    ) -> None:
+        original = self.db.db
+        with self.assertRaises(psycopg.OperationalError), self.db.atomic():
+            self.app.assign(self.coord, self.pid, self.reviewer)
+            # Interrupt only this test's own backend connection. Even if a
+            # caller catches the error, it must never commit a partial command.
+            with self.assertRaises(psycopg.OperationalError):
+                self.db.get("SELECT pg_terminate_backend(pg_backend_pid())")
+            self.assertTrue(original.broken)
+            with self.assertRaises(psycopg.OperationalError):
+                self.db.get("SELECT 1")
+            with self.assertRaises(psycopg.OperationalError):
+                self.app.assign(self.coord, self.pid, self.reviewer2)
+            self.assertIs(original, self.db.db)
+        self.assertIs(original, self.db.db)
+        self.fails(403, self.app.assign, self.speaker, self.pid, self.reviewer2)
+        self.assertIsNot(original, self.db.db)
+        self.assertEqual(0, self.events("talk.reviewer_assigned"))
+        self.assertEqual([], self.committee_view()["assignments"])
+        self.app.assign(self.coord, self.pid, self.reviewer2)
+        self.assertEqual(1, self.events("talk.reviewer_assigned"))
+        self.fails(403, self.app.detail, self.pid, self.reviewer, "reviewer")
+        self.assertEqual(
+            "in_review", self.app.detail(self.pid, self.reviewer2, "reviewer")["status"]
+        )
+
+    def test_parallel_readers_replace_one_failed_session_and_respect_shutdown(
+        self,
+    ) -> None:
+        namespace = self.db.one("SELECT current_schema()")[0]
+        with self.assertRaises(psycopg.OperationalError):
+            self.db.get("SELECT pg_terminate_backend(pg_backend_pid())")
+        with patch(
+            "cfp.db.connect", side_effect=psycopg.OperationalError
+        ) as unavailable:
+            with self.assertRaises(psycopg.OperationalError):
+                self.db.all("SELECT 1")
+            self.assertEqual(1, unavailable.call_count)
+        start = Barrier(2, timeout=5)
+
+        def read(_: int) -> tuple[int, str]:
+            start.wait()
+            row = self.db.all("SELECT pg_backend_pid(),current_schema()")[0]
+            return row[0], row[1]
+
+        with (
+            patch("cfp.db.connect", wraps=connect) as opened,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            first, second = pool.map(read, range(2))
+            self.assertEqual(first, second)
+            self.assertEqual(namespace, first[1])
+            self.db.close()
+            with self.assertRaises(psycopg.OperationalError):
+                self.db.get("SELECT 1")
+            self.assertEqual(1, opened.call_count)
+
+    def test_delivery_recovers_independent_provider_schema_after_disconnect(
+        self,
+    ) -> None:
+        with (
+            patch.dict(
+                os.environ,
+                APP_ENV="development",
+                DEMO_CRM_FAIL="0",
+                DEMO_PROGRAM_FAIL="0",
+                DEMO_EMAIL_FAIL="0",
+                KAFKA_BOOTSTRAP_SERVERS="",
+            ),
+            closing(Delivery([self.app])) as worker,
+        ):
+            provider = worker.providers[self.db]
+            assert isinstance(provider, DemoProviders)
+            self.publish()
+            self.app.confirm(self.speaker, self.pid)
+            schema = self.db.one("SELECT current_schema()")[0]
+            for connection in (self.db.db, provider.db):
+                with self.assertRaises(psycopg.OperationalError):
+                    connection.execute("SELECT pg_terminate_backend(pg_backend_pid())")
+            worker.run_once()
+            worker.run_once()
+            self.assertEqual("completed", self.app.saga(self.pid)["state"])
+            self.assertEqual(schema, self.db.one("SELECT current_schema()")[0])
+            self.assertEqual(
+                [schema + "_adapters"],
+                [row[0] for row in provider.db.execute("SELECT current_schema()")],
+            )
+            for table in ("sent_messages", "program_talks", "crm_participations"):
+                self.assertEqual(
+                    [self.pid],
+                    [
+                        row[0]
+                        for row in provider.db.execute(
+                            f"SELECT proposal_id FROM {table}"
+                        )
+                    ],
+                )
+
+    def test_projection_revision_changes_only_after_commit_across_connections(
+        self,
+    ) -> None:
+        observer = Store(self.db.path)
+        with closing(observer.db):
+
+            def revision() -> int:
+                return int(observer.one("SELECT revision FROM projection_revision")[0])
+
+            initial = revision()
+            with self.assertRaises(RuntimeError), self.db.atomic():
+                self.app.assign(self.coord, self.pid, self.reviewer)
+                self.assertEqual(initial, revision())
+                raise RuntimeError("Rollback")
+            self.assertEqual(initial, revision())
+            self.app.assign(self.coord, self.pid, self.reviewer)
+            assigned = revision()
+            self.assertGreater(assigned, initial)
+            self.app.review(self.reviewer, self.pid, SCORES, "Reason")
+            reviewed = revision()
+            self.assertGreater(reviewed, assigned)
+            self.app.edit(self.speaker, self.pid, self.content)
+            self.assertEqual(reviewed, revision())
+            self.app.conflict(self.reviewer, self.pid, "Conflict")
+            self.assertGreater(revision(), reviewed)
+
+    def test_missing_reservation_blocks_publication_and_confirmation(self) -> None:
+        self.reviewed()
+        self.app.close_round(self.coord, self.rid)
+        did = self.app.decide(self.coord, self.pid, "accepted")["id"]
+        with self.db.atomic():
+            self.db.db.execute("DELETE FROM accepted_slots")
+        self.fails(409, self.app.publish, self.coord, self.pid, did)
+        self.assertEqual(0, self.events("talk.decision_published"))
+        with self.db.atomic():
+            self.db.db.execute(
+                "INSERT INTO accepted_slots VALUES(%s,%s,%s)",
+                (self.rid, self.speaker, self.pid),
+            )
+        self.app.publish(self.coord, self.pid, did)
+        with self.db.atomic():
+            self.db.db.execute("DELETE FROM accepted_slots")
+        self.fails(409, self.app.confirm, self.speaker, self.pid)
+        self.assertEqual(0, self.events("speaker.participation_confirmed"))
+        self.assertEqual("accepted", self.speaker_view()["status"])
+
+    def test_future_database_version_is_rejected_without_overwriting_data(self) -> None:
+        with self.db.atomic():
+            self.db.db.execute(
+                "INSERT INTO selection_migrations(version) VALUES(999999)"
+            )
+        with self.assertRaisesRegex(RuntimeError, "newer application version"):
+            Store(self.db.path)
+        self.assertEqual("submitted", self.speaker_view()["status"])
+
     def test_concurrent_committee_members_can_only_reserve_one_talk(self) -> None:
         other = self.submitted()
         self.reviewed()
@@ -829,7 +991,7 @@ class CFPTests(unittest.TestCase):
         def reserve(store: Store, pid: str) -> str:
             start.wait()
             try:
-                return CFP(store).decide(self.coord, pid, "accepted")["outcome"]
+                return str(CFP(store).decide(self.coord, pid, "accepted")["outcome"])
             except DomainError as error:
                 return str(error.status)
 

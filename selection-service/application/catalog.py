@@ -3,8 +3,11 @@
 import json
 import os
 from pathlib import Path
+
 import httpx
+
 from cfp import DomainError
+
 
 class Catalog:
     """Read-only catalog adapter. In demo mode use an editable deployment fixture."""
@@ -23,10 +26,12 @@ class Catalog:
             if not os.getenv("KAFKA_BOOTSTRAP_SERVERS", "").strip():
                 raise RuntimeError("Configure Kafka for production")
         self.path = Path(
-            os.getenv("CATALOG_FILE", Path(__file__).resolve().parents[1] / "catalog.json")
+            os.getenv(
+                "CATALOG_FILE", Path(__file__).resolve().parents[1] / "catalog.json"
+            )
         )
 
-    def entries(self) -> list[dict[str,str]]:
+    def entries(self) -> list[dict[str, str]]:
         try:
             if self.url:
                 response = httpx.get(self.url, timeout=3, trust_env=False)
@@ -55,7 +60,7 @@ class Catalog:
         except (httpx.HTTPError, KeyError, TypeError, ValueError, OSError) as exc:
             raise DomainError(503, "Каталог конференций временно недоступен") from exc
 
-    def title(self, edition:str, fallback:str) -> str:
+    def title(self, edition: str, fallback: str) -> str:
         for row in self.entries():
             if row["edition_id"] == edition:
                 return row["title"]

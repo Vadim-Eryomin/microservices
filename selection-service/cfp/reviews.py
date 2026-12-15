@@ -24,9 +24,7 @@ class Reviews(Workflow):
         if not reviewer.strip():
             raise DomainError(400, "Выберите рецензента")
         if self.is_author(reviewer, pid):
-            raise DomainError(
-                409, "Автор любой версии заявки не может быть её рецензентом"
-            )
+            raise DomainError(409, "Этот участник недоступен для рецензирования заявки")
         if self._conflict(pid, reviewer):
             raise DomainError(409, "Рецензент сообщил о конфликте интересов")
         assigned_at = cfp.now()

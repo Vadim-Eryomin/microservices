@@ -45,7 +45,7 @@ export type Decision = {
 
 export type Proposal = {
   id: string;
-  delivery_mode: 'development' | 'production';
+  demo_delivery: boolean;
   role: 'speaker' | 'reviewer' | 'coordinator';
   speaker_id: string;
   round: Round;
@@ -79,8 +79,8 @@ export type Proposal = {
     sent_at: string | null;
     next_attempt_at: string | null;
   }[];
-  organizer_notifications?: { event_id: string; created_at: string }[];
-  saga?: { state: string; updated_at: string } | null;
+  organizer_notifications?: { proposal_id: string; created_at: string }[];
+  participation?: { state: string; updated_at: string } | null;
 };
 
 export type Command = {
@@ -189,3 +189,9 @@ export function ConfirmAction({
     </div>
   );
 }
+
+export const outcomes = {
+  accepted: 'Доклад принят',
+  rejected: 'Доклад отклонён',
+  revision_requested: 'Нужна доработка',
+};

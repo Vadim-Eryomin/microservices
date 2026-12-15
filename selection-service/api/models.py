@@ -1,11 +1,40 @@
 """Business input schemas. Unknown fields are rejected."""
 
 from typing import Annotated, Literal
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
 
-Role = Literal["coordinator","speaker","reviewer"]
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StringConstraints,
+    model_validator,
+)
+
+Role = Literal["coordinator", "speaker", "reviewer"]
+
+
+def valid_text(value: object) -> None:
+    if isinstance(value, str):
+        if "\x00" in value:
+            raise ValueError("Unsupported text")
+        value.encode("utf-8")
+    elif isinstance(value, list):
+        for item in value:
+            valid_text(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            valid_text(key)
+            valid_text(item)
+
 
 class Body(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def validate_text(cls, value: object) -> object:
+        valid_text(value)
+        return value
+
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
@@ -51,7 +80,7 @@ class ProposalIn(Body):
 
 class Edit(ProposalIn):
     base_version: int = Field(ge=1)
-    expected_status: Literal["draft","in_review","submitted","revision_requested"]
+    expected_status: Literal["draft", "in_review", "submitted", "revision_requested"]
 
 
 class Submit(Body):

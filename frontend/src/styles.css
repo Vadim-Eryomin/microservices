@@ -167,6 +167,14 @@ footer .logo svg { width:30px }
 .checkbox { display:flex; align-items:center; gap:12px; min-height:42px; font-weight:550 }
 .checkbox input { flex-shrink:0 }
 .listing { padding:0; overflow:hidden }
+.assignments-notices { border:1px solid var(--line); border-radius:16px; background:white; overflow:hidden }
+.assignments-notices summary { cursor:pointer; padding:16px 22px; background:var(--soft); color:#4830a9; display:flex; align-items:center; gap:9px; font-size:.96rem; font-weight:700 }
+.assignments-notices .indicator { margin-left:auto; flex:none }
+.assignments-notices[open] .indicator { transform:rotate(90deg) }
+.assignments-notices .list-item { width:100%; overflow-wrap:anywhere; background:white; text-align:left; border:none; font:inherit; cursor:pointer }
+.assignments-notices strong { display:block; margin-block:4px }
+.assignments-notices small { color:var(--muted) }
+.assignments-notices :focus-visible { outline-offset:-4px }
 .list-item { padding:22px 24px; color:var(--ink); font-size:.94rem; min-width:0 }
 .list-item+.list-item { border-top:1px solid var(--line) }
 .list-item:hover { background:#faf9ff }

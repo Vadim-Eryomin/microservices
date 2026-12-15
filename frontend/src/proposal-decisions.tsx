@@ -1,19 +1,15 @@
 import { useState } from 'react';
-import { Check, ClipboardList, Mail, Megaphone, Send } from 'lucide-react';
+import { Check, ClipboardList, Megaphone, Send } from 'lucide-react';
 import { can, dateTime, useUser } from './api';
-import { ConfirmAction, isOpen, type ActionProps, type Decision, type Proposal } from './proposal-model';
-
-const outcomes = {
-  accepted: 'Доклад принят',
-  rejected: 'Доклад отклонён',
-  revision_requested: 'Нужна доработка',
-};
+import { useUnsavedChanges } from './navigation';
+import { outcomes, ConfirmAction, isOpen, type ActionProps } from './proposal-model';
 
 export function DecisionActions({ proposal, busy, run }: ActionProps) {
   const user = useUser();
   const { id, status, round, completed_reviews = 0 } = proposal;
   const [outcome, setOutcome] = useState('');
   const [feedback, setFeedback] = useState('');
+  useUnsavedChanges(!!(outcome || feedback));
   const manage = can(user, 'decision.manage', round.edition_id);
   if (!manage && status !== 'decision_pending') return null;
 
@@ -65,7 +61,7 @@ export function DecisionActions({ proposal, busy, run }: ActionProps) {
         {pending.speaker_feedback && <p className="proposal-copy">{pending.speaker_feedback}</p>}
         <p className="proposal-caption">
           После публикации спикер увидит решение и комментарий в кабинете.{' '}
-          {proposal.delivery_mode === 'production'
+          {!proposal.demo_delivery
             ? 'Копия уйдёт по почте.'
             : 'В деморежиме письмо сохраняется в тестовом почтовом ящике.'}
         </p>
@@ -176,109 +172,6 @@ export function DecisionActions({ proposal, busy, run }: ActionProps) {
           </button>
         </form>
       )}
-    </section>
-  );
-}
-
-function Notification({ proposal, run, busy, decision }: ActionProps & { decision: Decision }) {
-  const user = useUser();
-  const item = proposal.notifications?.find((n) => n.decision_id === decision.id);
-  if (!item) return null;
-  const label =
-    item.status === 'sent'
-      ? 'Письмо отправлено'
-      : item.status === 'failed'
-        ? 'Письмо не отправлено'
-        : 'Письмо в очереди';
-  return (
-    <div className="proposal-between">
-      <div className="proposal-caption">
-        <p className="proposal-line">
-          <Mail size={16} />
-          {proposal.delivery_mode !== 'production' && 'Демо · '}
-          {label}
-          {item.sent_at && ` · ${dateTime(item.sent_at)}`}
-        </p>
-        {item.attempts > 0 && <p>Попыток отправки — {item.attempts}</p>}
-        {item.status !== 'sent' && item.next_attempt_at && (
-          <p>Следующая попытка — {dateTime(item.next_attempt_at)}</p>
-        )}
-      </div>
-      {item.status === 'failed' && can(user, 'notification.retry', proposal.round.edition_id) && (
-        <button
-          className="btn small"
-          disabled={busy}
-          onClick={() =>
-            run({
-              path: `/api/notifications/${decision.id}/retry`,
-              success: 'Письмо снова в очереди на отправку.',
-            })
-          }
-        >
-          Повторить отправку
-        </button>
-      )}
-    </div>
-  );
-}
-
-export function Decisions(props: ActionProps) {
-  const { proposal } = props;
-  const coordinator = proposal.role === 'coordinator';
-  const decisions = (proposal.decisions ?? []).filter((decision) => decision.published_at).reverse();
-  if (!decisions.length) return null;
-  return (
-    <section className="panel proposal-section">
-      <h2>
-        <Megaphone size={20} />
-        {decisions.length > 1 ? 'Решения комитета' : 'Решение комитета'}
-      </h2>
-      {decisions.map((decision) => (
-        <div key={decision.id} className="proposal-entry">
-          <div className="proposal-between">
-            <strong>{outcomes[decision.outcome]}</strong>
-            <span className="proposal-caption">
-              Версия {decision.version} · {dateTime(decision.published_at!)}
-            </span>
-          </div>
-          {decision.speaker_feedback && <p className="proposal-copy">{decision.speaker_feedback}</p>}
-          {coordinator && <Notification {...props} decision={decision} />}
-        </div>
-      ))}
-    </section>
-  );
-}
-
-export function Delivery({ proposal }: { proposal: Proposal }) {
-  const { saga, status, confirmation_deadline, organizer_notifications } = proposal;
-  if (
-    !saga ||
-    !['accepted', 'confirmed', 'not_confirmed', 'declined', 'declined_after_confirmation'].includes(status)
-  )
-    return null;
-  const states: Record<string, string> = {
-    awaiting_confirmation: confirmation_deadline
-      ? `Ожидаем ответ до ${dateTime(confirmation_deadline)}.`
-      : 'Ожидаем ответ спикера.',
-    notifying: 'Передаём подтверждение организаторам и в программу конференции.',
-    completed: 'Подтверждение передано организаторам и в программу конференции.',
-    releasing_slot: 'Спикер отказался от участия. Освобождаем место в программе.',
-    notifying_release: 'Место освобождено. Уведомляем организаторов.',
-    compensated: status === 'declined_after_confirmation' ? 'Место в программе освобождено.' : 'Резерв снят.',
-  };
-  return (
-    <section className="panel proposal-section">
-      <h2>Участие в программе</h2>
-      {proposal.delivery_mode !== 'production' && (
-        <p className="proposal-caption">Деморежим программы и CRM</p>
-      )}
-      <p>{states[saga.state] || 'Обрабатываем ответ спикера.'}</p>
-      {organizer_notifications?.map((notification) => (
-        <p className="proposal-caption" key={notification.event_id}>
-          Организаторы уведомлены об освобождении места · {dateTime(notification.created_at)}
-        </p>
-      ))}
-      <span className="proposal-caption">Обновлено {dateTime(saga.updated_at)}</span>
     </section>
   );
 }

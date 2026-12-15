@@ -104,7 +104,9 @@ class AccessUpdates(IdentityCase):
             self.assertNotIn("test-storage-detail", response.text)
         self.assertNotIn("test-storage-detail", "".join(logs.output))
         self.assertEqual(previous, self.epoch())
-        self.assertEqual([path], list(path.parent.iterdir()))
+        self.assertCountEqual(
+            [path, path.with_name(path.name + ".snapshot")], list(path.parent.iterdir())
+        )
         self.assertEqual(
             ["conf-a"], self.client.get("/access-requests", headers=self.speaker).json()
         )
@@ -141,3 +143,25 @@ class AccessUpdates(IdentityCase):
             200, self.client.delete(self.group, headers=self.admin).status_code
         )
         self.assertNotEqual(updated, self.epoch())
+
+    def test_operator_and_admin_rights_are_global_only(self) -> None:
+        self.assertEqual(
+            403,
+            self.client.get(
+                "/admin/permission-catalog", headers=self.speaker
+            ).status_code,
+        )
+        for permission in ("identity.groups.manage", "outbox.manage"):
+            body = {**self.base, "permissions": [permission]}
+            for method, url in (("PUT", self.group), ("POST", "/admin/groups")):
+                rejection = self.client.request(
+                    method, url, headers=self.admin, json=body
+                )
+                self.assertEqual(400, rejection.status_code)
+            updated = self.client.put(
+                self.group, headers=self.admin, json={**body, "edition_id": "*"}
+            )
+            self.assertEqual(200, updated.status_code)
+        self.assertEqual(
+            403, self.client.get("/admin/groups", headers=self.speaker).status_code
+        )

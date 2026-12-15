@@ -20,7 +20,7 @@ def docs() -> HTMLResponse:
 
 
 def create_app(settings: Settings) -> FastAPI:
-    storage = Store(settings.dsn, settings.epoch_path)
+    storage = Store(settings.dsn, settings.epoch_path, settings.jwt_secret)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

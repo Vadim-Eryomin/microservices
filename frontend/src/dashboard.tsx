@@ -3,6 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { ArrowRight, Check, ChevronRight, Files, Plus, RotateCw, Search, Users } from 'lucide-react';
 import { can, dateTime, useLoad, useUser, type Round } from './api';
 import { Failure, Loading, Status } from './ui';
+import { ReviewerNotifications } from './reviewer-notifications';
 
 type Summary = {
   id: string;
@@ -47,6 +48,7 @@ export function ProposalList() {
   const user = useUser();
   const [params, setParams] = useSearchParams();
   const [query, search] = useState('');
+  const [refresh, setRefresh] = useState(0);
   const available = roles.filter((r) => can(user, r.permission));
   const role = available.find((r) => r.id === params.get('role')) || available[0];
   const result = useLoad<Summary[]>('/api/proposals' + (role ? '?role=' + role.id : ''));
@@ -56,6 +58,15 @@ export function ProposalList() {
   const reviewer = role?.id === 'reviewer';
   const filter = query.toLowerCase().trim();
   const roundId = params.get('round');
+  // Use the entire list before search filters so the second acceptance cannot be hidden by a query.
+  const activeByRound = new Map<string, number>();
+  if (speaker) {
+    for (const item of result.data ?? []) {
+      if (item.status === 'accepted' || item.status === 'confirmed') {
+        activeByRound.set(item.round_id, (activeByRound.get(item.round_id) ?? 0) + 1);
+      }
+    }
+  }
   const items = result.data?.filter(
     (p) =>
       (!roundId || p.round_id === roundId) &&
@@ -69,7 +80,10 @@ export function ProposalList() {
           {role && (
             <button
               className="icon-btn"
-              onClick={result.retry}
+              onClick={() => {
+                result.retry();
+                setRefresh((n) => n + 1);
+              }}
               title="Обновить список"
               aria-label="Обновить список"
             >
@@ -89,6 +103,7 @@ export function ProposalList() {
           )}
         </div>
       </div>
+      {can(user, 'review.assignment.view') && <ReviewerNotifications refresh={refresh} />}
       {!role ? (
         <div className="panel blank">
           <span className="blank-icon">{admin ? <Users /> : <Files />}</span>
@@ -168,13 +183,20 @@ export function ProposalList() {
                     </small>
                     <h3>{p.title || 'Без названия'}</h3>
                     {!speaker && <span className="muted">{p.speaker_name}</span>}
-                    {speaker && nextSteps[p.status] && (
-                      <p className="follow">
-                        {nextSteps[p.status]}
-                        {p.status === 'accepted' &&
-                          p.confirmation_deadline &&
-                          ' до ' + dateTime(p.confirmation_deadline)}
-                      </p>
+                    {speaker &&
+                    ['accepted', 'confirmed'].includes(p.status) &&
+                    (activeByRound.get(p.round_id) ?? 0) > 1 ? (
+                      <p className="follow">Комитет уточняет, какой доклад оставить</p>
+                    ) : (
+                      speaker &&
+                      nextSteps[p.status] && (
+                        <p className="follow">
+                          {nextSteps[p.status]}
+                          {p.status === 'accepted' &&
+                            p.confirmation_deadline &&
+                            ' до ' + dateTime(p.confirmation_deadline)}
+                        </p>
+                      )
                     )}
                     {reviewer && !!p.reviewed && (
                       <span className="follow">
