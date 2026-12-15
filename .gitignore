@@ -15,7 +15,6 @@ frontend/*.tsbuildinfo
 **/.ruff_cache/
 test-results/
 .local/
-
 **/.mypy_cache/
 *.raw
 *.zip
