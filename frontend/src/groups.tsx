@@ -1,104 +1,180 @@
-import { Create, Datagrid, Edit, EditButton, FunctionField, List, SelectArrayInput, SimpleForm, Show, SimpleShowLayout, TextField, TextInput, TopToolbar, required, useDataProvider, useNotify, useRecordContext, useRefresh } from 'react-admin';
-import { Box, Button, Card, CardContent, Chip, Stack, TextField as MuiTextField, Typography } from '@mui/material';
 import { useState } from 'react';
-import { dataProvider } from './provider';
+import { ArrowLeft, ChevronRight, Plus, ShieldCheck, Users } from 'lucide-react';
+import { Link, useLocation } from 'react-router-dom';
+import { api, useAction, useLoad, type Edition } from './api';
+import { Failure, Loading } from './ui';
+import { type Access, type Group, type Permission, editionLabel, endpoint, groupLabel } from './group-model';
+import { GroupCard, GroupForm } from './group-settings';
 
-export const permissionChoices = [
-  ['round.manage', 'Раунды: создавать и закрывать приём'],
-  ['proposal.submit', 'Спикеры: подавать заявки'],
-  ['proposal.edit', 'Спикеры: редактировать заявки'],
-  ['proposal.withdraw', 'Спикеры: отзывать заявки'],
-  ['proposal.manage', 'ПК: просматривать и управлять заявками'],
-  ['review.assignment.manage', 'ПК: назначать и снимать рецензентов'],
-  ['review.assignment.view', 'Рецензенты: видеть назначенные заявки'],
-  ['review.submit', 'Рецензенты: отмечать конфликт и отправлять рецензии'],
-  ['discussion.internal', 'ПК: внутреннее обсуждение'],
-  ['discussion.speaker', 'Спикеры: вопросы и ответы'],
-  ['decision.manage', 'ПК: принимать решения и согласовывать доработки'],
-  ['participation.confirm', 'Спикеры: подтверждать участие'],
-  ['participation.decline', 'Спикеры: отказываться от участия'],
-  ['participation.expire', 'Организаторы: закрывать истёкшие подтверждения'],
-  ['notification.retry', 'ПК: повторять отправку уведомления'],
-  ['outbox.manage', 'Операторы: обрабатывать исходящие события'],
-  ['identity.groups.manage', 'Администраторы: управлять группами и составом'],
-].map(([id, name]) => ({ id, name }));
-
-export function GroupList() {
-  return <List perPage={30} sort={{ field: 'edition_id', order: 'ASC' }}>
-    <Datagrid rowClick="show" bulkActionButtons={false}>
-      <TextField source="group_name" label="Группа" />
-      <TextField source="edition_id" label="Выпуск" />
-      <FunctionField label="Пользователи" render={(record: any) => record.members?.length ?? 0} />
-      <FunctionField label="Прав" render={(record: any) => record.permissions?.length ?? 0} />
-      <EditButton label="Изменить права" />
-    </Datagrid>
-  </List>;
+export default function Groups() {
+  const { pathname } = useLocation();
+  const [, , id, mode] = pathname.split('/');
+  const groups = useLoad<Group[]>(endpoint);
+  const permissions = useLoad<Permission[]>('/auth/admin/permission-catalog');
+  const catalog = useLoad<Edition[]>('/api/catalog');
+  const requests = useLoad<Access[]>('/auth/admin/access-requests');
+  const error = [groups, permissions, catalog, requests].find((x) => x.error);
+  if (error) return <Failure error={error.error} retry={error.retry} />;
+  if (!groups.data || !permissions.data || !catalog.data || !requests.data) return <Loading />;
+  const record = groups.data.find((g) => g.id === id);
+  const reload = () => {
+    groups.retry();
+    requests.retry();
+  };
+  const data = { catalog: catalog.data, permissions: permissions.data, reload };
+  if (id)
+    return (
+      <section className="narrow stack">
+        <Link className="back" to="/groups">
+          <ArrowLeft size={17} />
+          Группы и доступ
+        </Link>
+        {id === 'create' || (record && mode === 'edit' && record.group_name !== 'platform-admin') ? (
+          <GroupForm key={id} group={record} {...data} />
+        ) : record ? (
+          <GroupCard group={record} {...data} />
+        ) : (
+          <p className="error">Группа не найдена.</p>
+        )}
+      </section>
+    );
+  return (
+    <section className="stack">
+      <div className="section-title">
+        <h1>Группы и доступ</h1>
+        <Link to="/groups/create" className="btn primary">
+          <Plus />
+          Создать группу
+        </Link>
+      </div>
+      {!!requests.data.length && (
+        <div className="panel stack">
+          <h2>
+            Запросы спикеров <span className="count">{requests.data.length}</span>
+          </h2>
+          {requests.data.map((item) => (
+            <AccessRow
+              key={item.user_id + item.edition_id}
+              item={item}
+              groups={groups.data!}
+              catalog={catalog.data!}
+              reload={reload}
+            />
+          ))}
+        </div>
+      )}
+      {groups.data.length === 1 && (
+        <div className="notice">
+          Начните с группы организаторов. Выберите конференцию и добавьте в группу тех, кто откроет приём
+          докладов. Спикерам и рецензентам нужны отдельные группы.
+        </div>
+      )}
+      <div className="panel listing">
+        {groups.data.map((group) => (
+          <Link className="list-item" key={group.id} to={'/groups/' + group.id + '/show'}>
+            <span className="blank-icon">
+              {group.group_name === 'platform-admin' ? <ShieldCheck /> : <Users />}
+            </span>
+            <div className="grow">
+              <h3>{groupLabel(group)}</h3>
+              <span className="muted">{editionLabel(group.edition_id, catalog.data!)}</span>
+            </div>
+            <span className="muted">Участников — {group.members.length}</span>
+            <ChevronRight size={20} />
+          </Link>
+        ))}
+      </div>
+    </section>
+  );
 }
 
-export function GroupCreate() {
-  return <Create title="Создать группу" redirect="list">
-    <SimpleForm>
-      <TextInput source="group_name" label="Код группы" helperText="Например: conf-02-12-2026-org" validate={required()} fullWidth />
-      <TextInput source="edition_id" label="ID выпуска конференции" helperText="Права группы действуют только в этом выпуске" validate={required()} fullWidth />
-      <SelectArrayInput source="permissions" label="Права группы" choices={permissionChoices} optionText="name" optionValue="id" validate={required()} fullWidth />
-    </SimpleForm>
-  </Create>;
-}
-
-export function GroupEdit() {
-  return <Edit title="Настроить права группы">
-    <SimpleForm>
-      <TextInput source="group_name" label="Код группы" validate={required()} fullWidth />
-      <TextInput source="edition_id" label="ID выпуска конференции" validate={required()} fullWidth />
-      <SelectArrayInput source="permissions" label="Права группы" choices={permissionChoices} optionText="name" optionValue="id" validate={required()} fullWidth />
-    </SimpleForm>
-  </Edit>;
-}
-
-function Memberships() {
-  const group = useRecordContext<any>();
-  const provider = useDataProvider() as typeof dataProvider;
-  const notify = useNotify();
-  const refresh = useRefresh();
-  const [email, setEmail] = useState('');
-  const [busy, setBusy] = useState(false);
-  if (!group) return null;
-  const identityProvider = provider as typeof dataProvider & { identityCommand: (path: string, method?: string, body?: unknown) => Promise<any> };
-  async function change(path: string, method: string, body?: unknown) {
-    setBusy(true);
-    try { await identityProvider.identityCommand(path, method, body); notify('Состав группы обновлён', { type: 'success' }); setEmail(''); refresh(); }
-    catch (error) { notify(error instanceof Error ? error.message : 'Не удалось обновить группу', { type: 'error' }); }
-    finally { setBusy(false); }
-  }
-  return <Card variant="outlined"><CardContent>
-    <Typography variant="h6" sx={{ fontWeight: 800, mb: 1 }}>Участники</Typography>
-    <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ mb: 2 }}>
-      <MuiTextField label="Email зарегистрированного пользователя" type="email" value={email} onChange={event => setEmail(event.target.value)} fullWidth />
-      <Button variant="contained" disabled={!email || busy} onClick={() => change(`/admin/groups/${group.id}/members`, 'POST', { email })}>Добавить</Button>
-    </Stack>
-    {group.members?.length ? group.members.map((member: any) => <Stack key={member.id} direction="row" justifyContent="space-between" alignItems="center" sx={{ py: 1, borderTop: '1px solid #edf0f5' }}>
-      <Box><Typography fontWeight={700}>{member.display_name}</Typography><Typography variant="body2" color="text.secondary">{member.email}</Typography></Box>
-      <Button color="error" disabled={busy} onClick={() => change(`/admin/groups/${group.id}/members/${member.id}`, 'DELETE')}>Убрать</Button>
-    </Stack>) : <Typography color="text.secondary">В группе пока никого нет.</Typography>}
-  </CardContent></Card>;
-}
-
-function PermissionList() {
-  const group = useRecordContext<any>();
-  if (!group) return null;
-  const lookup = new Map(permissionChoices.map(item => [item.id, item.name]));
-  return <Stack direction="row" useFlexGap flexWrap="wrap" spacing={1}>
-    {(group.permissions || []).map((id: string) => <Chip key={id} label={lookup.get(id) || id} />)}
-  </Stack>;
-}
-
-export function GroupShow() {
-  return <Show actions={<TopToolbar><EditButton label="Изменить группу" /></TopToolbar>}>
-    <SimpleShowLayout>
-      <TextField source="group_name" label="Группа" />
-      <TextField source="edition_id" label="Выпуск" />
-      <PermissionList />
-      <Memberships />
-    </SimpleShowLayout>
-  </Show>;
+function AccessRow({
+  item,
+  groups,
+  catalog,
+  reload,
+}: {
+  item: Access;
+  groups: Group[];
+  catalog: Edition[];
+  reload: () => void;
+}) {
+  const possible = groups.filter(
+    (g) => g.edition_id === item.edition_id && g.permissions.includes('proposal.submit'),
+  );
+  const [id, select] = useState(possible.length === 1 ? possible[0].id : '');
+  const { run, error, busy } = useAction();
+  return (
+    <div className="stack divided">
+      <div>
+        <h3>{item.display_name}</h3>
+        <p className="muted">
+          {item.email} · {editionLabel(item.edition_id, catalog)}
+        </p>
+      </div>
+      {possible.length > 0 && (
+        <label>
+          Группа спикеров
+          <select value={id} onChange={(e) => select(e.target.value)}>
+            <option value="">Выберите группу</option>
+            {possible.map((g) => (
+              <option key={g.id} value={g.id}>
+                {g.group_name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {id && (
+        <small>
+          Будут выданы все права выбранной группы. Проверьте её состав разрешений перед добавлением.
+        </small>
+      )}
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+      <div className="actions">
+        {possible.length ? (
+          <button
+            className="btn primary"
+            disabled={!id || busy}
+            onClick={() =>
+              run(async () => {
+                await api(endpoint + '/' + id + '/members', 'POST', { email: item.email });
+                reload();
+              })
+            }
+          >
+            Добавить в группу
+          </button>
+        ) : (
+          <Link to={'/groups/create?edition=' + encodeURIComponent(item.edition_id)} className="btn">
+            Создать группу спикеров
+          </Link>
+        )}
+        <button
+          className="btn"
+          disabled={busy}
+          onClick={() =>
+            run(async () => {
+              if (window.confirm('Отклонить запрос от ' + item.display_name + '?')) {
+                await api(
+                  '/auth/admin/access-requests/' +
+                    item.user_id +
+                    '?edition_id=' +
+                    encodeURIComponent(item.edition_id),
+                  'DELETE',
+                );
+                reload();
+              }
+            })
+          }
+        >
+          Отклонить
+        </button>
+      </div>
+    </div>
+  );
 }

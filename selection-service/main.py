@@ -1,7 +1,6 @@
-import json
+"""Selection ASGI entry point. All business endpoints live in routers."""
+
 import os
-from datetime import datetime, timezone
-from typing import Annotated
 
 import jwt
 from fastapi import Depends, FastAPI, HTTPException
@@ -275,4 +274,5 @@ def expire_confirmations(body: ExpireIn, user: Identity):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
+
+    uvicorn.run(app, host="127.0.0.1", port=int(os.getenv("PORT", "8000")))

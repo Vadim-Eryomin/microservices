@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cfp:events:v1",
+  "title": "CFP event",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "event_id", "kind", "occurred_at", "payload"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "event_id": {"type": "string", "format": "uuid"},
+    "kind": {"type": "string"},
+    "occurred_at": {"type": "string", "format": "date-time"},
+    "payload": {"type": "object"}
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "kind": {"enum": ["round.opened", "round.closed"]},
+        "payload": {
+          "additionalProperties": false,
+          "required": ["round_id", "edition_id", "deadline"],
+          "properties": {
+            "round_id": {"$ref": "#/$defs/text"},
+            "edition_id": {"$ref": "#/$defs/text"},
+            "deadline": {"type": "string", "format": "date-time"}
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "enum": [
+            "talk.draft_saved", "talk.submitted", "talk.updated", "talk.revision_proposed", "talk.revision_approved",
+            "talk.revision_rejected", "talk.withdrawn", "talk.acceptance_replaced", "speaker.confirmation_expired",
+            "speaker.declined", "speaker.declined_after_confirmation", "program.slot_released"
+          ]
+        },
+        "payload": {"$ref": "#/$defs/proposal", "unevaluatedProperties": false}
+      }
+    },
+    {
+      "properties": {
+        "kind": {"const": "talk.message_posted"},
+        "payload": {
+          "$ref": "#/$defs/proposal",
+          "required": ["message_id", "visibility"],
+          "properties": {
+            "message_id": {"type": "string", "format": "uuid"},
+            "visibility": {"enum": ["internal", "speaker"]}
+          },
+          "unevaluatedProperties": false
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {"const": "talk.reviewer_assigned"},
+        "payload": {
+          "$ref": "#/$defs/proposal",
+          "oneOf": [
+            {
+              "required": ["reviewer_id", "assigned_at"],
+              "properties": {
+                "reviewer_id": {"$ref": "#/$defs/text"},
+                "assigned_at": {"type": "string", "format": "date-time"}
+              }
+            },
+            {"$ref": "#/$defs/old_review"}
+          ],
+          "unevaluatedProperties": false
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {"enum": ["talk.reviewer_removed", "talk.conflict_recorded", "talk.reviewed"]},
+        "payload": {
+          "$ref": "#/$defs/proposal",
+          "oneOf": [
+            {"required": ["reviewer_id"], "properties": {"reviewer_id": {"$ref": "#/$defs/text"}}},
+            {"$ref": "#/$defs/old_review"}
+          ],
+          "unevaluatedProperties": false
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {"const": "talk.decision_made"},
+        "payload": {"$ref": "#/$defs/decision", "unevaluatedProperties": false}
+      }
+    },
+    {
+      "properties": {
+        "kind": {"const": "talk.decision_published"},
+        "payload": {
+          "$ref": "#/$defs/decision",
+          "required": ["outcome"],
+          "properties": {"outcome": {"enum": ["accepted", "rejected", "revision_requested"]}},
+          "unevaluatedProperties": false
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {"const": "speaker.participation_confirmed"},
+        "payload": {
+          "$ref": "#/$defs/proposal",
+          "required": ["title", "public_description", "format", "duration_minutes", "language"],
+          "properties": {
+            "title": {"$ref": "#/$defs/text"},
+            "public_description": {"$ref": "#/$defs/text"},
+            "format": {"type": "string"},
+            "duration_minutes": {"type": ["integer", "null"], "minimum": 1},
+            "language": {"type": "string"},
+            "legacy": {"const": true}
+          },
+          "if": {"not": {"required": ["legacy"]}},
+          "then": {"properties": {
+            "format": {"minLength": 1},
+            "language": {"minLength": 1},
+            "duration_minutes": {"type": "integer"}
+          }},
+          "unevaluatedProperties": false
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "proposal": {
+      "required": ["proposal_id", "version", "edition_id", "speaker_id"],
+      "properties": {
+        "proposal_id": {"$ref": "#/$defs/text"},
+        "version": {"type": "integer", "minimum": 1},
+        "edition_id": {"$ref": "#/$defs/text"},
+        "speaker_id": {"$ref": "#/$defs/text"}
+      }
+    },
+    "old_review": {
+      "required": ["legacy"],
+      "properties": {"legacy": {"const": true}}
+    },
+    "decision": {
+      "$ref": "#/$defs/proposal",
+      "required": ["decision_id"],
+      "properties": {"decision_id": {"$ref": "#/$defs/text"}}
+    }
+  }
+}

@@ -1,0 +1,4 @@
+target-version = "py311"
+src = ["selection-service", "identity-service", "selection-service/tests"]
+[lint]
+select = ["E9", "F", "I", "UP"]

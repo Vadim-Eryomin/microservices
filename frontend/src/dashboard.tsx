@@ -1,90 +1,248 @@
-import { useGetList, useDataProvider, useNotify, useRefresh, usePermissions } from 'react-admin';
-import { Alert, Box, Button, Card, CardContent, Chip, Grid, Skeleton, Stack, Typography } from '@mui/material';
 import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { dataProvider } from './provider';
+import { Link, useSearchParams } from 'react-router-dom';
+import { ArrowRight, Check, ChevronRight, Files, Plus, RotateCw, Search, Users } from 'lucide-react';
+import { can, dateTime, useLoad, useUser, type Round } from './api';
+import { Failure, Loading, Status } from './ui';
+import { ReviewerNotifications } from './reviewer-notifications';
 
-export function Dashboard() {
-  const rounds = useGetList('rounds', { pagination: { page: 1, perPage: 5 }, sort: { field: 'created_at', order: 'DESC' } });
-  const proposals = useGetList('proposals', { pagination: { page: 1, perPage: 100 }, sort: { field: 'updated_at', order: 'DESC' } });
-  const provider = useDataProvider() as typeof dataProvider;
-  const notify = useNotify();
-  const refresh = useRefresh();
-  const navigate = useNavigate();
-  const { permissions } = usePermissions();
-  const [busy, setBusy] = useState(false);
-  const list = proposals.data || [];
-  const pending = list.filter(item => ['submitted', 'in_review', 'revision_pending'].includes(item.status)).length;
-  const accepted = list.filter(item => ['accepted', 'confirmed'].includes(item.status)).length;
-  const drafts = list.filter(item => item.status === 'draft').length;
-  const latestRound = rounds.data?.[0];
-  const can = (permission: string, edition?: string) => Array.isArray(permissions) && permissions.some((p: any) => p.name === permission && (p.edition_id === '*' || (edition && p.edition_id === edition)));
-
-  async function command(path: string) {
-    setBusy(true);
-    try {
-      const result = await provider.command(path, 'POST', path.includes('expire') ? { edition_id: latestRound?.edition_id } : undefined);
-      notify(path.includes('expire') ? `Срок истёк: ${result.expired}` : `Событий обработано: ${result.length}`, { type: 'success' });
-      refresh();
-    } catch (error) { notify(error instanceof Error ? error.message : 'Команда не выполнена', { type: 'error' }); }
-    finally { setBusy(false); }
+type Summary = {
+  id: string;
+  round_id: string;
+  edition_id: string;
+  title: string;
+  conference: string;
+  status: string;
+  version: number;
+  role: string;
+  speaker_name: string;
+  reviewed?: number;
+  invalid_review?: boolean;
+  confirmation_deadline?: string;
+};
+const roles = [
+  {
+    id: 'speaker',
+    permission: 'proposal.submit',
+    label: 'Мои доклады',
+    empty: 'Вы ещё не создали заявку. Выберите конференцию, чтобы начать черновик.',
+  },
+  {
+    id: 'reviewer',
+    permission: 'review.assignment.view',
+    label: 'Мне на оценку',
+    empty: 'Организаторы пока не назначили вам заявок на рецензию.',
+  },
+  {
+    id: 'coordinator',
+    permission: 'proposal.manage',
+    label: 'Отбор докладов',
+    empty: 'Здесь появятся заявки, которые спикеры отправят на отбор.',
+  },
+];
+const nextSteps: Record<string, string> = {
+  draft: 'Заполните и отправьте заявку',
+  revision_requested: 'Внесите правки',
+  accepted: 'Подтвердите участие',
+};
+export function ProposalList() {
+  const user = useUser();
+  const [params, setParams] = useSearchParams();
+  const [query, search] = useState('');
+  const [refresh, setRefresh] = useState(0);
+  const available = roles.filter((r) => can(user, r.permission));
+  const role = available.find((r) => r.id === params.get('role')) || available[0];
+  const result = useLoad<Summary[]>('/api/proposals' + (role ? '?role=' + role.id : ''));
+  const admin = can(user, 'identity.groups.manage', '*');
+  const open = can(user, 'round.manage');
+  const speaker = role?.id === 'speaker';
+  const reviewer = role?.id === 'reviewer';
+  const filter = query.toLowerCase().trim();
+  const roundId = params.get('round');
+  // Use the entire list before search filters so the second acceptance cannot be hidden by a query.
+  const activeByRound = new Map<string, number>();
+  if (speaker) {
+    for (const item of result.data ?? []) {
+      if (item.status === 'accepted' || item.status === 'confirmed') {
+        activeByRound.set(item.round_id, (activeByRound.get(item.round_id) ?? 0) + 1);
+      }
+    }
   }
-
-  return <Box className="dashboard-page">
-    <Stack direction={{ xs: 'column', md: 'row' }} spacing={2} sx={{ justifyContent: 'space-between', alignItems: { md: 'center' }, mb: 3 }}>
-      <Box><Typography variant="overline" color="primary">ОБЗОР ОТБОРА</Typography><Typography variant="h4" sx={{ fontWeight: 800 }}>Панель комитета</Typography><Typography color="text.secondary">Состояние заявок и ближайший раунд в одном месте.</Typography></Box>
-      <Stack direction="row" spacing={1} sx={{ flexWrap: 'wrap' }}>
-        {latestRound && can('participation.expire', latestRound.edition_id) && <Button variant="outlined" disabled={busy} onClick={() => command('/confirmations/expire')}>Закрыть истёкшие подтверждения</Button>}
-        {can('outbox.manage') && <Button variant="contained" disabled={busy} onClick={() => command('/outbox/drain')}>Обработать очередь событий</Button>}
-      </Stack>
-    </Stack>
-    {(rounds.error || proposals.error) && <Alert severity="error" sx={{ mb: 3 }} action={<Button color="inherit" size="small" onClick={() => refresh()}>Повторить</Button>}>Не удалось загрузить данные панели.</Alert>}
-    <Grid container spacing={2} sx={{ mb: 3 }}>
-      <Grid size={{ xs: 12, sm: 6, md: 3 }}><StatCard label="Всего заявок" value={proposals.total ?? '—'} accent="blue" loading={proposals.isLoading} /></Grid>
-      <Grid size={{ xs: 12, sm: 6, md: 3 }}><StatCard label="На рассмотрении" value={pending} accent="amber" loading={proposals.isLoading} /></Grid>
-      <Grid size={{ xs: 12, sm: 6, md: 3 }}><StatCard label="Приняты / подтверждены" value={accepted} accent="green" loading={proposals.isLoading} /></Grid>
-      <Grid size={{ xs: 12, sm: 6, md: 3 }}><StatCard label="Черновики" value={drafts} accent="purple" loading={proposals.isLoading} /></Grid>
-    </Grid>
-    <Grid container spacing={2}>
-      <Grid size={{ xs: 12, md: 7 }}>
-        <Card className="surface-card"><CardContent>
-          <Stack direction="row" sx={{ justifyContent: 'space-between', alignItems: 'center', mb: 2 }}><Box><Typography variant="h6" sx={{ fontWeight: 800 }}>Последние заявки</Typography><Typography variant="body2" color="text.secondary">Откройте карточку, чтобы назначить рецензентов или принять решение.</Typography></Box><Button onClick={() => navigate('/proposals')}>Все заявки</Button></Stack>
-          {proposals.isLoading ? <Skeleton height={110} /> : proposals.error ? null : !list.length ? <EmptyState text="Пока нет доступных заявок." /> : <Stack divider={<Box className="row-divider" />}>
-            {list.slice(0, 6).map(item => <Box component="button" type="button" key={item.id} className="proposal-row" onClick={() => navigate(`/proposals/${item.id}/show`)}>
-              <Box sx={{ minWidth: 0 }}><Typography sx={{ fontWeight: 700 }} noWrap>{item.current_version?.title || 'Без названия'}</Typography><Typography variant="caption" color="text.secondary">{item.speaker_id} · версия {item.version}</Typography></Box>
-              <StatusTag status={item.status} />
-            </Box>)}
-          </Stack>}
-        </CardContent></Card>
-      </Grid>
-      <Grid size={{ xs: 12, md: 5 }}>
-        <Card className="surface-card"><CardContent>
-          <Typography variant="h6" sx={{ fontWeight: 800, mb: .5 }}>Текущий раунд</Typography>
-          {rounds.isLoading ? <Skeleton height={90} /> : rounds.error ? null : latestRound ? <Stack spacing={1.5}>
-            <Typography variant="h5" sx={{ fontWeight: 800 }}>{latestRound.edition_id}</Typography>
-            <Stack direction="row" spacing={1}><StatusTag status={latestRound.status} /><Chip size="small" label={`${latestRound.min_reviews} рецензии минимум`} /></Stack>
-            <Typography color="text.secondary">Приём до {new Date(latestRound.deadline).toLocaleString('ru-RU')}</Typography>
-            <Button variant="outlined" onClick={() => navigate(`/rounds/${latestRound.id}/show`)}>Открыть раунд</Button>
-          </Stack> : <EmptyState text="Раунд ещё не создан." action={<Button onClick={() => navigate('/rounds/create')}>Создать раунд</Button>} />}
-        </CardContent></Card>
-        <Card className="surface-card" sx={{ mt: 2 }}><CardContent>
-          <Typography variant="h6" sx={{ fontWeight: 800, mb: 1 }}>Быстрый переход</Typography>
-          <Stack direction="row" spacing={1} sx={{ flexWrap: 'wrap' }}><Button onClick={() => navigate('/rounds')}>Раунды отбора</Button><Button onClick={() => navigate('/proposals')}>Заявки</Button><Button onClick={() => navigate('/rounds/create')}>Новый раунд</Button></Stack>
-        </CardContent></Card>
-      </Grid>
-    </Grid>
-  </Box>;
+  const items = result.data?.filter(
+    (p) =>
+      (!roundId || p.round_id === roundId) &&
+      [p.title, p.conference, p.speaker_name].join(' ').toLowerCase().includes(filter),
+  );
+  return (
+    <div className="stack">
+      <div className="section-title">
+        <h1>{available.length === 1 ? role.label : 'Заявки'}</h1>
+        <div className="actions">
+          {role && (
+            <button
+              className="icon-btn"
+              onClick={() => {
+                result.retry();
+                setRefresh((n) => n + 1);
+              }}
+              title="Обновить список"
+              aria-label="Обновить список"
+            >
+              <RotateCw />
+            </button>
+          )}
+          {(speaker || !role) && (
+            <Link className="btn primary" to="/#conferences">
+              <Plus />
+              Подать заявку
+            </Link>
+          )}
+          {role?.id === 'coordinator' && open && (
+            <Link className="btn primary" to="/rounds">
+              К раундам <ArrowRight />
+            </Link>
+          )}
+        </div>
+      </div>
+      {can(user, 'review.assignment.view') && <ReviewerNotifications refresh={refresh} />}
+      {!role ? (
+        <div className="panel blank">
+          <span className="blank-icon">{admin ? <Users /> : <Files />}</span>
+          <div>
+            <h2>{admin ? 'Настройте группы конференции' : 'Начните с выбора конференции'}</h2>
+            <p className="muted">
+              {admin
+                ? 'Создайте группу организаторов и добавьте участников по почте. Для управления раундами добавьте в неё и себя.'
+                : 'Нажмите «Подать заявку» у подходящей конференции, чтобы запросить доступ спикера. Для рецензирования нужно приглашение организатора.'}
+            </p>
+          </div>
+          {admin && (
+            <Link className="btn" to="/groups">
+              К группам
+            </Link>
+          )}
+          {open && (
+            <Link className="btn" to="/rounds">
+              К раундам
+            </Link>
+          )}
+        </div>
+      ) : (
+        <>
+          <div className="section-title">
+            {available.length > 1 && (
+              <div className="tabs">
+                {available.map((r) => (
+                  <button
+                    key={r.id}
+                    aria-pressed={r.id === role.id}
+                    onClick={() => {
+                      search('');
+                      setParams({ role: r.id });
+                    }}
+                  >
+                    {r.label}
+                  </button>
+                ))}
+              </div>
+            )}
+            {roundId && <Link to="/proposals?role=coordinator">Все конференции</Link>}
+            {!!result.data?.length && (
+              <label className="search">
+                <Search size={18} />
+                <input
+                  aria-label="Поиск заявок"
+                  type="search"
+                  placeholder="Поиск заявок"
+                  value={query}
+                  onChange={(e) => search(e.target.value)}
+                />
+              </label>
+            )}
+          </div>
+          {result.error ? (
+            <Failure error={result.error} retry={result.retry} />
+          ) : !items ? (
+            <Loading />
+          ) : !items.length ? (
+            <div className="panel blank">
+              <span className="blank-icon">
+                <Files />
+              </span>
+              <div>
+                <h3>{query ? 'Ничего не найдено' : 'Заявок пока нет'}</h3>
+                <p className="muted">{query ? 'Попробуйте другую формулировку.' : role.empty}</p>
+              </div>
+            </div>
+          ) : (
+            <div className="panel listing">
+              {items.map((p) => (
+                <Link className="list-item" key={p.id} to={'/proposals/' + p.id + '/show?role=' + p.role}>
+                  <div className="grow">
+                    <small>
+                      {p.conference} · Версия {p.version}
+                    </small>
+                    <h3>{p.title || 'Без названия'}</h3>
+                    {!speaker && <span className="muted">{p.speaker_name}</span>}
+                    {speaker &&
+                    ['accepted', 'confirmed'].includes(p.status) &&
+                    (activeByRound.get(p.round_id) ?? 0) > 1 ? (
+                      <p className="follow">Комитет уточняет, какой доклад оставить</p>
+                    ) : (
+                      speaker &&
+                      nextSteps[p.status] && (
+                        <p className="follow">
+                          {nextSteps[p.status]}
+                          {p.status === 'accepted' &&
+                            p.confirmation_deadline &&
+                            ' до ' + dateTime(p.confirmation_deadline)}
+                        </p>
+                      )
+                    )}
+                    {reviewer && !!p.reviewed && (
+                      <span className="follow">
+                        <Check size={16} />
+                        Оценено
+                      </span>
+                    )}
+                    {reviewer && p.invalid_review && (
+                      <span className="follow">
+                        {p.status === 'in_review' && can(user, 'review.submit', p.edition_id)
+                          ? 'Исправьте рецензию'
+                          : 'Рецензия не засчитана'}
+                      </span>
+                    )}
+                  </div>
+                  <Status status={p.status} />
+                  <ChevronRight size={20} />
+                </Link>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+      {(!role || speaker) && <RequestedRounds />}
+    </div>
+  );
 }
 
-function StatCard({ label, value, accent, loading }: { label: string; value: string | number; accent: string; loading: boolean }) {
-  return <Card className={`stat-card stat-${accent}`}><CardContent><Typography color="text.secondary" variant="body2">{label}</Typography>{loading ? <Skeleton width={70} height={48} /> : <Typography variant="h3" sx={{ fontWeight: 800 }}>{value}</Typography>}</CardContent></Card>;
-}
-
-function StatusTag({ status }: { status: string }) {
-  const labels: Record<string,string> = { draft:'Черновик',submitted:'Подана',in_review:'На рецензии',accepted:'Принята',confirmed:'Подтверждена',rejected:'Отклонена',revision_requested:'Доработка',revision_pending:'На согласовании',withdrawn:'Отозвана',declined:'Отказ',declined_after_confirmation:'Отказ',not_confirmed:'Срок истёк',open:'Открыт',closed:'Закрыт' };
-  return <span className={`status-pill status-${status}`}>{labels[status] || status}</span>;
-}
-
-function EmptyState({ text, action }: { text: string; action?: React.ReactNode }) {
-  return <Box className="empty-state"><Typography color="text.secondary">{text}</Typography>{action}</Box>;
+function RequestedRounds() {
+  const requests = useLoad<string[]>('/auth/access-requests');
+  const rounds = useLoad<Round[]>('/api/public/rounds');
+  if (requests.error) return <Failure error={requests.error} retry={requests.retry} />;
+  if (!requests.data?.length) return null;
+  if (rounds.error) return <Failure error={rounds.error} retry={rounds.retry} />;
+  const pending = rounds.data?.filter((r) => requests.data?.includes(r.edition_id));
+  if (!pending?.length) return null;
+  return (
+    <section className="panel stack">
+      <h2>Запросы на доступ</h2>
+      {pending.map((r) => (
+        <a className="list-item" key={r.id} href={'/rounds/' + r.id + '/apply'}>
+          <strong className="grow">{r.title}</strong>
+          <span>Проверить доступ</span>
+          <ChevronRight />
+        </a>
+      ))}
+    </section>
+  );
 }

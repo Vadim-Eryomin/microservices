@@ -1,45 +1,70 @@
-import React from 'react';
-import ReactDOM from 'react-dom/client';
-import { Admin, Resource } from 'react-admin';
-import { createBrowserRouter, RouterProvider } from 'react-router-dom';
-import { ThemeProvider, createTheme } from '@mui/material/styles';
-import { dataProvider } from './provider';
-import { authProvider } from './auth';
-import { RoundList, RoundCreate, RoundShow } from './rounds';
-import { ProposalList, ProposalShow } from './proposals';
-import { GroupCreate, GroupEdit, GroupList, GroupShow } from './groups';
-import { PublicPage, RegisterPage } from './public';
-import { Dashboard } from './dashboard';
-import { AppLayout, LoginPage } from './layout';
+import { lazy, Suspense, useEffect } from 'react';
+import { createRoot } from 'react-dom/client';
+import {
+  createBrowserRouter,
+  createRoutesFromElements,
+  Route,
+  Link,
+  Outlet,
+  RouterProvider,
+  useLocation,
+} from 'react-router-dom';
+import { AuthPage } from './auth';
+import { PublicPage, ApplicationGate } from './public';
+import { Loading } from './ui';
+import { AccountLayout } from './layout';
+import { ProposalList } from './dashboard';
+import '@fontsource-variable/manrope';
 import './styles.css';
 
+const Groups = lazy(() => import('./groups'));
+const Rounds = lazy(() => import('./rounds'));
+const NewProposal = lazy(() => import('./proposals').then((m) => ({ default: m.NewProposal })));
+const ProposalShow = lazy(() => import('./proposals').then((m) => ({ default: m.ProposalShow })));
+
 function App() {
+  const { pathname, hash } = useLocation();
+  useEffect(() => {
+    if (hash) document.getElementById(hash.slice(1))?.scrollIntoView();
+    else window.scrollTo(0, 0);
+    const title = document.querySelector('h1')?.textContent;
+    document.title = title ? title + ' · Секция' : 'Секция · Отбор докладов';
+  }, [pathname, hash]);
   return (
-    <Admin
-      title="CFP · Отбор докладов"
-      disableTelemetry
-      theme={adminTheme}
-      darkTheme={adminTheme}
-      dataProvider={dataProvider}
-      authProvider={authProvider}
-      dashboard={Dashboard}
-      layout={AppLayout}
-      loginPage={LoginPage}
-    >
-      <Resource name="rounds" list={RoundList} create={RoundCreate} show={RoundShow} options={{ label: 'Раунды' }} />
-      <Resource name="proposals" list={ProposalList} show={ProposalShow} options={{ label: 'Заявки' }} />
-      <Resource name="groups" list={GroupList} create={GroupCreate} edit={GroupEdit} show={GroupShow} options={{ label: 'Группы и доступ' }} />
-    </Admin>
+    <Suspense fallback={<Loading />}>
+      <Outlet />
+    </Suspense>
   );
 }
 
-const adminTheme = createTheme({ palette: { mode: 'light', primary: { main: '#315fc4' }, secondary: { main: '#6849b5' }, background: { default: '#f5f7fb', paper: '#ffffff' }, text: { primary: '#17243b', secondary: '#61718a' } }, typography: { fontFamily: 'Inter, system-ui, sans-serif', button: { textTransform: 'none', fontWeight: 650 } }, shape: { borderRadius: 12 }, components: { MuiButton: { defaultProps: { disableElevation: true } }, MuiPaper: { styleOverrides: { rounded: { borderRadius: 14 } } } } });
-const publicTheme = adminTheme;
-const router = createBrowserRouter([
-  { path: '/public', element: <ThemeProvider theme={publicTheme}><PublicPage /></ThemeProvider> },
-  { path: '/register', element: <ThemeProvider theme={publicTheme}><RegisterPage /></ThemeProvider> },
-  { path: '*', element: <App /> },
-]);
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode><RouterProvider router={router} /></React.StrictMode>,
+const router = createBrowserRouter(
+  createRoutesFromElements(
+    <Route element={<App />}>
+      <Route path="/" element={<PublicPage />} />
+      <Route path="/public" element={<PublicPage />} />
+      <Route path="/login" element={<AuthPage register={false} key="login" />} />
+      <Route path="/register" element={<AuthPage register key="register" />} />
+      <Route element={<AccountLayout />}>
+        <Route path="/proposals" element={<ProposalList />} />
+        <Route path="/proposals/:pid/show" element={<ProposalShow />} />
+        <Route
+          path="/rounds/:rid/apply"
+          element={<ApplicationGate>{(round) => <NewProposal round={round} />}</ApplicationGate>}
+        />
+        <Route path="/rounds/*" element={<Rounds />} />
+        <Route path="/groups/*" element={<Groups />} />
+      </Route>
+      <Route
+        path="*"
+        element={
+          <main className="wrap page stack">
+            <h1>Страница не найдена</h1>
+            <Link to="/">К конференциям</Link>
+          </main>
+        }
+      />
+    </Route>,
+  ),
 );
+
+createRoot(document.getElementById('root')!).render(<RouterProvider router={router} />);

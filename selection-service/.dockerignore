@@ -4,3 +4,9 @@ __pycache__
 .pytest_cache
 data
 .env
+
+.env.*
+.mypy_cache
+.ruff_cache
+*.sqlite*
+tests

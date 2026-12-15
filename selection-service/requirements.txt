@@ -1,3 +1,10 @@
-fastapi==0.115.12
-uvicorn[standard]==0.34.0
-PyJWT==2.10.1
+fastapi==0.168.0
+uvicorn[standard]==0.56.0
+PyJWT==2.15.1
+redis==5.2.1
+httpx==0.28.1
+confluent-kafka==2.16.2
+jsonschema==4.26.0
+rfc3339-validator==0.1.4
+
+psycopg[binary]==3.3.10

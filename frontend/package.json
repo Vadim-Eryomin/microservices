@@ -1,26 +1,26 @@
 {
-  "name": "conference-cfp-admin",
+  "name": "section-conference",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --host 0.0.0.0",
+    "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview --host 0.0.0.0"
+    "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {
-    "@emotion/react": "^11.14.0",
-    "@emotion/styled": "^11.14.1",
-    "@mui/material": "^7.3.11",
-    "@vitejs/plugin-react": "latest",
-    "react": "^18.3.1",
-    "react-admin": "^5.15.7",
-    "react-dom": "^18.3.1",
-    "typescript": "^5.8.3",
-    "vite": "^8.0.0"
+    "@fontsource-variable/manrope": "^5.2.6",
+    "lucide-react": "^0.544.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "react-router-dom": "^7.18.7"
   },
   "devDependencies": {
-    "@types/react": "^18.3.23",
-    "@types/react-dom": "^18.3.7"
+    "@types/react": "18.3.32",
+    "@types/react-dom": "18.3.7",
+    "@types/node": "^22.15.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "typescript": "5.9.3",
+    "vite": "^8.4.0"
   }
 }
